@@ -93,20 +93,34 @@ class SPaths:
     # SEARCH TOOLS
     # -----------------------------------------------------------------
     def open_search_window(self):
-        xbmc.executebuiltin("Skin.Reset(SearchInput)")
-        xbmc.executebuiltin("Skin.Reset(SearchInputEncoded)")
-        xbmc.executebuiltin("Skin.SetString(SearchInputTraktEncoded,none)")
-        xbmc.executebuiltin("ClearProperty(fentastic.results,1121)")
+        # Only the Open Search Window behavior restores the latest search.
+        # Other search behaviors retain their existing handling.
+        restore_last = (
+            not xbmc.getCondVisibility('Skin.HasSetting(DefaultSearchWindowBehavior)')
+            and not xbmc.getCondVisibility('Skin.HasSetting(NoSearchResultsWindow)')
+        )
+        rows = self.fetch_all_spaths()
+        self.apply_search_history_to_skin(rows)
+        latest = rows[0][1].strip() if restore_last and rows else ''
 
-        xbmc.executebuiltin("ActivateWindow(1121)")
-        xbmc.sleep(150)  # allow skin conditions to evaluate
+        xbmc.executebuiltin('Skin.Reset(SearchInput)')
+        xbmc.executebuiltin('Skin.Reset(SearchInputEncoded)')
+        xbmc.executebuiltin('Skin.SetString(SearchInputTraktEncoded,none)')
+        xbmc.executebuiltin('ClearProperty(fentastic.results,1121)')
 
-        count = int(xbmc.getInfoLabel("Skin.String(SearchHistoryCount)") or 0)
+        if latest:
+            encoded = quote(latest)
+            xbmc.executebuiltin(f'Skin.SetString(SearchInput,{latest})')
+            xbmc.executebuiltin(f'Skin.SetString(SearchInputEncoded,{encoded})')
+            xbmc.executebuiltin(f'Skin.SetString(SearchInputTraktEncoded,{encoded})')
+            xbmc.executebuiltin('SetProperty(fentastic.results,1,1121)')
 
-        if count > 0:
-            xbmc.executebuiltin("SetFocus(9000)")
+        xbmc.executebuiltin('ActivateWindow(1121)')
+        xbmc.sleep(150)
+        if rows:
+            xbmc.executebuiltin('SetFocus(9000)')
         else:
-            xbmc.executebuiltin("SetFocus(27400)")
+            xbmc.executebuiltin('SetFocus(27400)')
 
 
     def search_input(self, search_term=None):

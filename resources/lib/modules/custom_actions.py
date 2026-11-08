@@ -161,6 +161,7 @@ def set_image(target="other"):
     settings = {
         "home": ("HomeCustomBackground", "LastHomeBackgroundDir", "Choose Home Screen Background Image"),
         "other": ("CustomBackground", "LastBackgroundDir", "Choose Background Image for Other Windows"),
+        "search": ("SearchResultsBackground", "LastSearchBackgroundDir", "Choose Search Results Background"),
     }
     skin_string, last_dir_string, dialog_title = settings.get(target, settings["other"])
 
@@ -169,7 +170,7 @@ def set_image(target="other"):
 
     # Fallback default
     if not last_dir:
-        last_dir = default_background_dir
+        last_dir = "special://skin/extras/search_backgrounds/" if target == "search" else default_background_dir
 
     # Ensure trailing slash
     if not last_dir.endswith(("/", "\\")):
@@ -181,7 +182,7 @@ def set_image(target="other"):
     if image_file and image_file.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
 
         translated_file = xbmcvfs.translatePath(image_file)
-        translated_default_dir = xbmcvfs.translatePath(default_background_dir)
+        translated_default_dir = xbmcvfs.translatePath("special://skin/extras/search_backgrounds/" if target == "search" else default_background_dir)
 
         # If chosen from the skin backgrounds folder, store special:// path
         # If chosen outside Kodi, store the OS path
@@ -380,6 +381,10 @@ def choose_color():
 # ----------------------------------------------------------
 def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 	lookfeel = str(lookfeel or '').strip().lower()
+	if not keep_artwork and lookfeel in SEARCH_BACKGROUND_DEFAULTS:
+		xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,special://skin/extras/search_backgrounds/%s)' % SEARCH_BACKGROUND_DEFAULTS[lookfeel])
+		xbmc.executebuiltin('Skin.SetString(SearchBackgroundBrightness,Medium)')
+		xbmc.executebuiltin('Skin.SetString(SearchBackgroundOpacity,Off)')
 
 	if lookfeel == 'fenplus':
 		if not keep_artwork:
@@ -401,6 +406,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(ClassicFENtastic)')
 		xbmc.executebuiltin('Skin.Reset(EstuaryLookFeel)')
 		xbmc.executebuiltin('Skin.Reset(StockEstuaryVideoOSD)')
+		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
                     set_skin_color(color='FENtastic Plus', reload_skin=False, show_notification=False)
@@ -428,6 +434,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(ClassicFENtastic)')
 		xbmc.executebuiltin('Skin.Reset(EstuaryLookFeel)')
 		xbmc.executebuiltin('Skin.Reset(StockEstuaryVideoOSD)')
+		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
                     set_skin_color(color='FENtastic Hybrid', reload_skin=False, show_notification=False)
@@ -476,6 +483,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.SetBool(ClassicFENtastic)')
 		xbmc.executebuiltin('Skin.Reset(EstuaryLookFeel)')
 		xbmc.executebuiltin('Skin.Reset(StockEstuaryVideoOSD)')
+		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
                     set_skin_color(color='Classic FENtastic', reload_skin=False, show_notification=False)
@@ -503,6 +511,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.SetBool(EstuaryLookFeel)')
 		xbmc.executebuiltin('Skin.SetBool(StockEstuaryVideoOSD)')
 		xbmc.executebuiltin('Skin.Reset(HomeNoSearchButton)')
+		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
                     set_skin_color(color='Estuary', reload_skin=False, show_notification=False)
@@ -511,6 +520,31 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 
 	xbmc.log(f'FENtastic: Invalid Look & Feel preset {lookfeel}', xbmc.LOGERROR)
 	return False
+
+
+SEARCH_BACKGROUND_DEFAULTS = {
+    'fenplus': 'search (8).jpg',
+    'classic': 'search (8).jpg',
+    'hybrid': 'search (14).png',
+    'cinema': 'search (1).jpg',
+    'estuary': 'search (15).png',
+}
+
+
+def current_search_background_default():
+    for setting, preset in [('CinemaLookFeel', 'cinema'), ('EstuaryLookFeel', 'estuary'),
+                            ('FENtasticHybrid', 'hybrid'), ('ClassicFENtastic', 'classic')]:
+        if xbmc.getCondVisibility('Skin.HasSetting(%s)' % setting):
+            return SEARCH_BACKGROUND_DEFAULTS[preset]
+    return SEARCH_BACKGROUND_DEFAULTS['fenplus']
+
+
+def reset_search_background():
+    filename = current_search_background_default()
+    xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,special://skin/extras/search_backgrounds/%s)' % filename)
+    xbmc.executebuiltin('Skin.SetString(SearchBackgroundBrightness,Medium)')
+    xbmc.executebuiltin('Skin.SetString(SearchBackgroundOpacity,Off)')
+    return True
 
 
 def choose_lookfeel():

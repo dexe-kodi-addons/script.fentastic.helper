@@ -206,6 +206,10 @@ def routing():
 
         return set_image(target=_get("target", "other"))
 
+    if mode == "reset_search_background":
+        from modules.custom_actions import reset_search_background
+        return reset_search_background()
+
     if mode == "set_image_logo":
         from modules.custom_actions import set_image_logo
 
