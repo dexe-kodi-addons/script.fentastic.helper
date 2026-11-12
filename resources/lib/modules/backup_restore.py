@@ -5,6 +5,7 @@ import xbmc, xbmcaddon, xbmcgui, xbmcvfs
 import sqlite3
 import zipfile
 import tempfile
+import json
 import xml.etree.ElementTree as ET
 
 dialog = xbmcgui.Dialog()
@@ -412,61 +413,124 @@ def backup_config():
         dialog.ok("Backup Canceled", "No backup name was entered.")
         return
 
+    # Backup Gui Settings & Favourites (Optional)
+    include_gui = dialog.yesno(
+        "Backup GUI Settings",
+        "Include Kodi GUI settings in this backup?[CR][CR]"
+        "[COLOR=yellow]Warning:[/COLOR] These settings include device-specific "
+        "audio, display and hardware options.[CR][CR]"
+        "Restoring them on a different device may cause audio, display or playback problems. "
+        "Select No if you plan to use this backup on another device.",
+        nolabel="No", yeslabel="Yes"
+    )
+
+    favs_source = translatePath("special://profile/favourites.xml")
+    include_favs = os.path.isfile(favs_source) and dialog.yesno(
+        "Backup Favourites", "Include Kodi favourites in this backup?",
+        nolabel="No", yeslabel="Yes"
+    )
+
     base_backup_dir = get_backup_subdir("User_Configs")
     backup_dir = os.path.join(base_backup_dir, backup_name)
     zip_path = backup_dir + ".zip"
-
     skin_backup_dir = os.path.join(backup_dir, "skin_files")
     skin_settings_backup_dir = os.path.join(backup_dir, "skin_settings")
 
-    for d in (skin_backup_dir, skin_settings_backup_dir):
-        ensure_dir(d)
-
-    # Paths
-    xml_dir = xbmcvfs.translatePath("special://skin/xml/")
-    db_src = xbmcvfs.translatePath("special://profile/addon_data/script.fentastic.helper/cpath_cache.db")
-
-    # Backup Menus/Widgets and main menu order
-    for file in xbmcvfs.listdir(xml_dir)[1]:
-        file_lower = file.lower()
-        if "script-fentastic" in file_lower or file_lower == "includes_mainmenu.xml":
-            src = os.path.join(xml_dir, file)
-            dst = os.path.join(skin_backup_dir, file)
-            copy_file(src, dst)
-
-    # Backup database
-    if xbmcvfs.exists(db_src):
-        copy_file(db_src, os.path.join(backup_dir, "cpath_cache.db"))
-
-    # Backup skin settings   
-    if os.path.exists(os.path.join(data_path, skin_id)) and os.path.exists(os.path.join(skin_settings_backup_dir)):
-        try:
-            shutil.copytree(os.path.join(data_path, skin_id),os.path.join(skin_settings_backup_dir, skin_id),dirs_exist_ok=True)
-        except Exception as e:
-            xbmc.log('Failed to backup %s. Reason: %s' % (os.path.join(skin_settings_backup_dir, skin_id), e),xbmc.LOGINFO)
-
-    # Create zip
     try:
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
+        if os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir)
+        if os.path.exists(zip_path) and not dialog.yesno(
+                "Backup Exists", "A backup with this name exists.[CR][CR]Overwrite it?"):
+            return
+        os.makedirs(skin_backup_dir)
+        os.makedirs(skin_settings_backup_dir)
 
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-            for root, dirs, files in os.walk(backup_dir):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    arcname = os.path.relpath(file_path, backup_dir)
-                    zipf.write(file_path, arcname)
+        def backup_copy(src, dst):
+            if not os.path.isfile(src):
+                raise IOError("Required backup source missing: %s" % src)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
 
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        xml_dir = translatePath("special://skin/xml/")
+        for filename in os.listdir(xml_dir):
+            low = filename.lower()
+            if ("script-fentastic" in low or low == "includes_mainmenu.xml") and os.path.isfile(os.path.join(xml_dir, filename)):
+                backup_copy(os.path.join(xml_dir, filename), os.path.join(skin_backup_dir, filename))
+
+        db_src = translatePath("special://profile/addon_data/script.fentastic.helper/cpath_cache.db")
+        if os.path.isfile(db_src):
+            backup_copy(db_src, os.path.join(backup_dir, "cpath_cache.db"))
+
+        skin_data_src = os.path.join(data_path, skin_id)
+        if not os.path.isdir(skin_data_src):
+            raise IOError("Skin settings directory not found: %s" % skin_data_src)
+        shutil.copytree(skin_data_src, os.path.join(skin_settings_backup_dir, skin_id))
+
+        result = json.loads(xbmc.executeJSONRPC(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "Settings.GetSettingValue",
+            "params": {"setting": "lookandfeel.skincolors"}
+        })))
+        color_name = result["result"]["value"]
+        if not isinstance(color_name, str) or not color_name:
+            raise ValueError("No active skin color scheme returned")
+        with open(os.path.join(backup_dir, "skin_color.json"), "w", encoding="utf-8") as f:
+            json.dump({"lookandfeel.skincolors": color_name}, f)
+
+        # Backup if files exist
+        if include_gui:
+            backup_copy(os.path.join(user_path, gui_file), os.path.join(backup_dir, gui_file))
+        if include_favs:
+            backup_copy(favs_source, os.path.join(backup_dir, fav_file))
+
+        temp_zip = zip_path + ".tmp"
+        try:
+            with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED) as zipf:
+                for root_dir, dirs, files in os.walk(backup_dir):
+                    for filename in files:
+                        file_path = os.path.join(root_dir, filename)
+                        zipf.write(file_path, os.path.relpath(file_path, backup_dir))
+            os.replace(temp_zip, zip_path)
+        finally:
+            if os.path.exists(temp_zip):
+                os.remove(temp_zip)
 
     except Exception as e:
-        xbmc.log('Failed to create backup zip %s. Reason: %s' % (zip_path, e), xbmc.LOGINFO)
-        dialog.ok("Backup Failed", "Failed to create backup zip.")
+        xbmc.log("FENtastic Plus: user config backup failed: %s" % e, xbmc.LOGERROR)
+        dialog.ok("Backup Failed", "Could not create backup:[CR]%s" % e)
         return
+    finally:
+        if os.path.isdir(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
-    display_path = os.path.normpath(zip_path)
+    dialog.ok("Backup Completed",
+              "Backup saved as: [COLOR=gold]%s.zip[/COLOR][CR]Location:[CR][COLOR=gold]%s[/COLOR]" %
+              (backup_name, os.path.normpath(zip_path)))
 
-    dialog.ok("Backup Completed",f"Backup saved as: [COLOR=gold]{backup_name}.zip[/COLOR][CR]"f"Location:[CR][COLOR=gold]{display_path}[/COLOR]")
+
+def write_restored_skin_color(gui_path, color_name):
+    """Persist the selected skin color without relying on Kodi shutdown."""
+    if not os.path.isfile(gui_path):
+        raise IOError("Kodi GUI settings file not found: %s" % gui_path)
+    tree = ET.parse(gui_path)
+    root = tree.getroot()
+    setting = root.find(".//setting[@id='lookandfeel.skincolors']")
+    if setting is None:
+        settings = root.find("settings") if root.tag != "settings" else root
+        if settings is None:
+            raise ValueError("Unrecognized Kodi GUI settings XML structure")
+        setting = ET.SubElement(settings, "setting", {"id": "lookandfeel.skincolors"})
+    if "value" in setting.attrib:
+        setting.set("value", color_name)
+    else:
+        setting.text = color_name
+    # Write to a temporary file and replace the original only on success.
+    temp_path = gui_path + ".fentastic_restore_tmp"
+    try:
+        tree.write(temp_path, encoding="utf-8", xml_declaration=True)
+        os.replace(temp_path, gui_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 # -------------------------------------------------
@@ -474,68 +538,126 @@ def backup_config():
 # -------------------------------------------------
 def restore_config():
     base_backup_dir = get_backup_subdir("User_Configs")
-
-    # Open the configured backup directory and allow browsing elsewhere
     zip_path = dialog.browseSingle(1, "Choose Backup To Restore", "", ".zip", False, False, base_backup_dir)
-
     if not zip_path:
         return
-
     if not zip_path.lower().endswith(".zip"):
         dialog.ok("Restore Error", "Selected file is not a ZIP archive.")
         return
 
     selected_backup = os.path.basename(zip_path)
-    extract_path = os.path.join(base_backup_dir, "_restore_temp")
+    extract_path = tempfile.mkdtemp(prefix="fentastic_restore_")
 
     try:
-        if os.path.exists(extract_path):
-            shutil.rmtree(extract_path, ignore_errors=True)
-
-        ensure_dir(extract_path)
-
+        # Stage and validate everything before asking the user to close Kodi.
         with zipfile.ZipFile(zip_path, "r") as zipf:
+            if zipf.testzip() is not None:
+                raise ValueError("Backup ZIP failed its integrity check")
+            base = os.path.realpath(extract_path)
+            for info in zipf.infolist():
+                target = os.path.realpath(os.path.join(base, info.filename))
+                if not target.startswith(base + os.sep) and target != base:
+                    raise ValueError("Unsafe path in backup ZIP")
             zipf.extractall(extract_path)
 
-        backup_path = extract_path
-        skin_backup_path = os.path.join(backup_path, "skin_files/")
-        skin_settings_backup_path = os.path.join(backup_path, "skin_settings/")
+        skin_backup_path = os.path.join(extract_path, "skin_files")
+        skin_settings_src = os.path.join(extract_path, "skin_settings", skin_id)
+        if not os.path.isdir(skin_backup_path) or not os.path.isdir(skin_settings_src):
+            raise ValueError("Backup is missing skin configuration files")
 
-        # Restore skin XML files
-        xml_dir = xbmcvfs.translatePath("special://skin/xml/")
+        backup_xmls = [f for f in os.listdir(skin_backup_path)
+                       if os.path.isfile(os.path.join(skin_backup_path, f)) and f.lower().endswith(".xml")]
+        if not backup_xmls:
+            raise ValueError("No menu/widget XML files found in backup")
+        for filename in backup_xmls:
+            ET.parse(os.path.join(skin_backup_path, filename))
 
-        delete_files_starting_with(dst_cfg, 'script-fentastic')
-        
-        if xbmcvfs.exists(skin_backup_path):
-            for file in xbmcvfs.listdir(skin_backup_path)[1]:
-                src = os.path.join(skin_backup_path, file)
-                dst = os.path.join(xml_dir, file)
-                copy_file(src, dst)
+        saved_color = None
+        color_metadata = os.path.join(extract_path, "skin_color.json")
+        if os.path.isfile(color_metadata):
+            with open(color_metadata, "r", encoding="utf-8") as f:
+                saved_color = json.load(f).get("lookandfeel.skincolors")
+            if not isinstance(saved_color, str) or not saved_color:
+                raise ValueError("Invalid saved skin color setting")
 
-        #Restore skin settings            
-        if os.path.exists(os.path.join(data_path, skin_id)):
-            try:
-                shutil.copytree(os.path.join(skin_settings_backup_path, skin_id), os.path.join(data_path, skin_id), dirs_exist_ok=True)
-            except Exception as e:
-                xbmc.log('Failed to restore %s. Reason: %s' % (os.path.join(data_path, skin_id), e), xbmc.LOGINFO)
+        gui_src = os.path.join(extract_path, gui_file)
+        if os.path.isfile(gui_src):
+            ET.parse(gui_src)
+            if not dialog.yesno(
+                    "Restore GUI Settings",
+                    "This backup includes guisettings.xml.[CR][CR]"
+                    "[COLOR=yellow]Warning:[/COLOR] Restoring GUI settings will replace "
+                    "your current Kodi-wide settings, including device-specific audio, "
+                    "display and hardware options.[CR][CR]"
+                    "Restoring settings from a different device may cause audio, display "
+                    "or playback problems.[CR][CR]"
+                    "Restore GUI settings? Select No to keep your current Kodi settings.",
+                    nolabel="No", yeslabel="Yes"):
+                gui_src = None
+        else:
+            gui_src = None
 
-        #Restore database
-        ensure_dir(db_dst_dir)
-        db_src = os.path.join(backup_path, "cpath_cache.db")
-        if xbmcvfs.exists(db_src):
-            copy_file(db_src, os.path.join(db_dst_dir, "cpath_cache.db"))
+        fav_src = os.path.join(extract_path, fav_file)
+        if os.path.isfile(fav_src):
+            if not dialog.yesno(
+                    "Restore Favourites",
+                    "This backup includes favourites.xml.[CR][CR]"
+                    "Restoring it will replace your current Kodi favourites.[CR][CR]"
+                    "Restore favourites?",
+                    nolabel="No", yeslabel="Yes"):
+                fav_src = None
+        else:
+            fav_src = None
+
+        db_src = os.path.join(extract_path, "cpath_cache.db")
+
+        # Nothing has been applied to Kodi at this point.
+        if not dialog.yesno(
+            "Restore Ready",
+            "Backup: [COLOR=gold]%s[/COLOR][CR][CR]"
+            "Select OK to apply the backup and force close Kodi.[CR][CR]"
+            "Restart Kodi to load the restored configuration." % selected_backup,
+            nolabel="Cancel", yeslabel="OK"
+        ):
+            return
+
+        # Apply only AFTER the user dismisses the dialog. Do not call Kodi's
+        # normal shutdown: it could write its cached settings over these files.
+        xml_dir = translatePath("special://skin/xml/")
+        os.makedirs(xml_dir, exist_ok=True)
+        for filename in os.listdir(xml_dir):
+            if filename.lower().startswith("script-fentastic") and filename.lower().endswith(".xml"):
+                os.remove(os.path.join(xml_dir, filename))
+        for filename in backup_xmls:
+            shutil.copy2(os.path.join(skin_backup_path, filename), os.path.join(xml_dir, filename))
+
+        skin_settings_dst = os.path.join(data_path, skin_id)
+        os.makedirs(skin_settings_dst, exist_ok=True)
+        shutil.copytree(skin_settings_src, skin_settings_dst, dirs_exist_ok=True)
+
+        if os.path.isfile(db_src):
+            os.makedirs(db_dst_dir, exist_ok=True)
+            shutil.copy2(db_src, os.path.join(db_dst_dir, "cpath_cache.db"))
+        if fav_src:
+            shutil.copy2(fav_src, os.path.join(user_path, fav_file))
+
+        # Write GUI settings last. Persist the backed-up skin color directly
+        # in the file so the immediate forced exit cannot discard the change.
+        gui_dst = os.path.join(user_path, gui_file)
+        if gui_src:
+            shutil.copy2(gui_src, gui_dst)
+        if saved_color is not None:
+            write_restored_skin_color(gui_dst, saved_color)
+
+        xbmc.log("FENtastic Plus: restored user config '%s'; force closing Kodi" % selected_backup,
+                 xbmc.LOGINFO)
+        os._exit(1)
 
     except Exception as e:
-        xbmc.log('Failed to restore backup zip %s. Reason: %s' % (zip_path, e), xbmc.LOGINFO)
-        dialog.ok("Restore Failed", "Failed to restore backup zip.")
-        return
-
+        xbmc.log("FENtastic Plus: user config restore failed: %s" % e, xbmc.LOGERROR)
+        dialog.ok("Restore Failed", "Could not fully restore backup:[CR]%s" % e)
     finally:
-        if os.path.exists(extract_path):
-            shutil.rmtree(extract_path, ignore_errors=True)
-    
-    dialog.ok("Restore Complete", f"Restored backup:   [COLOR=gold]{selected_backup}[/COLOR]")
-    xbmc.executebuiltin("ReloadSkin()")
+        shutil.rmtree(extract_path, ignore_errors=True)
 
 
 # -------------------------------------------------
