@@ -30,6 +30,7 @@ skin_id = root.attrib['id']
 #GUI/FAV Variables
 gui_file = 'guisettings.xml'
 fav_file = 'favourites.xml'
+advanced_file = 'advancedsettings.xml'
 
 #Menu/Widget Default Configs
 dst_cfg = xbmcvfs.translatePath('special://skin/xml/')
@@ -377,6 +378,106 @@ def restore_favs():
     xbmcgui.Dialog().ok("FENtastic Plus", "To save changes you now need to force close Kodi.\n\nPress OK to force close Kodi.")
     os._exit(1)
 
+# Advanced settings backup / restore
+# Kodi reads advancedsettings.xml at startup, so a restart is required.
+def backup_advanced():
+    if not dialog.yesno("FENtastic Plus", "Backup Kodi advancedsettings.xml?"):
+        return
+
+    src = translatePath("special://profile/advancedsettings.xml")
+    dst = os.path.join(get_backup_subdir("advanced_bkup"), advanced_file)
+    if not xbmcvfs.exists(src):
+        dialog.notification("FENtastic Plus", "No advancedsettings.xml file found.", addon_icon, 3000)
+        return
+    try:
+        ET.parse(src)
+    except Exception as exc:
+        dialog.ok("Backup Failed", "Invalid advancedsettings.xml:[CR]%s" % exc)
+        return
+    backup_file(src, dst, "advanced settings")
+
+
+def restore_advanced():
+    src = os.path.join(get_backup_subdir("advanced_bkup"), advanced_file)
+    dst = translatePath("special://profile/advancedsettings.xml")
+    if not xbmcvfs.exists(src):
+        dialog.notification("FENtastic Plus", "No advanced settings backup found.", addon_icon, 3000)
+        return
+    try:
+        ET.parse(src)
+    except Exception as exc:
+        dialog.ok("Restore Failed", "Backup is not valid XML:[CR]%s" % exc)
+        return
+    if not dialog.yesno(
+        "Restore Advanced Settings",
+        "Replace your current advancedsettings.xml?[CR][CR]"
+        "[COLOR=yellow]Warning:[/COLOR] This file may contain device-specific "
+        "paths, credentials and playback settings.[CR][CR]"
+        "Kodi must be restarted for changes to take effect.",
+        nolabel="Cancel", yeslabel="Restore"
+    ):
+        return
+
+    # Stage a copy before replacing the live file. Keep a rollback copy
+    # so a failed replacement does not discard existing settings.
+    staged = dst + ".fentastic_tmp"
+    rollback = dst + ".fentastic_previous"
+    try:
+        if xbmcvfs.exists(staged):
+            xbmcvfs.delete(staged)
+        if not xbmcvfs.copy(src, staged):
+            raise IOError("Could not stage advanced settings backup")
+        ET.parse(staged)
+        had_previous = xbmcvfs.exists(dst)
+        if had_previous:
+            if xbmcvfs.exists(rollback):
+                xbmcvfs.delete(rollback)
+            if not xbmcvfs.copy(dst, rollback):
+                raise IOError("Could not preserve current advanced settings")
+            if not xbmcvfs.delete(dst):
+                raise IOError("Could not replace current advanced settings")
+        if not xbmcvfs.copy(staged, dst):
+            if had_previous:
+                xbmcvfs.copy(rollback, dst)
+            raise IOError("Could not write restored advanced settings")
+        if xbmcvfs.exists(rollback):
+            xbmcvfs.delete(rollback)
+    except Exception as exc:
+        xbmc.log("FENtastic Plus: advanced settings restore failed: %s" % exc, xbmc.LOGERROR)
+        dialog.ok("Restore Failed", "Could not restore advanced settings:[CR]%s" % exc)
+        return
+    finally:
+        if xbmcvfs.exists(staged):
+            xbmcvfs.delete(staged)
+
+    dialog.ok("Restore Complete", "Advanced settings restored.[CR][CR]"
+              "Restart Kodi to apply the restored settings.")
+
+
+def import_advanced():
+    src = dialog.browseSingle(1, "Select advancedsettings.xml", "", ".xml")
+    if not src:
+        return
+    try:
+        ET.parse(src)
+    except Exception as exc:
+        dialog.ok("Import Failed", "Selected file is not valid XML:[CR]%s" % exc)
+        return
+    dst = os.path.join(get_backup_subdir("advanced_bkup"), advanced_file)
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        dialog.ok("Import Backup", "This file is already the advanced settings backup.")
+        return
+    if not backup_file(src, dst, "advanced settings"):
+        return
+    if dialog.yesno("Import Complete", "Advanced settings imported.[CR][CR]Restore them now?",
+                    nolabel="No", yeslabel="Yes"):
+        restore_advanced()
+
+
+def export_advanced():
+    export_backup("advanced_bkup", "advanced settings")
+
+
 # Restore Skin Settings
 def restore_skin(skin_save):
     if not os.path.exists(skin_save):
@@ -427,6 +528,16 @@ def backup_config():
     favs_source = translatePath("special://profile/favourites.xml")
     include_favs = os.path.isfile(favs_source) and dialog.yesno(
         "Backup Favourites", "Include Kodi favourites in this backup?",
+        nolabel="No", yeslabel="Yes"
+    )
+
+    advanced_source = translatePath("special://profile/advancedsettings.xml")
+    include_advanced = os.path.isfile(advanced_source) and dialog.yesno(
+        "Backup Advanced Settings",
+        "Include Kodi advancedsettings.xml in this backup?[CR][CR]"
+        "[COLOR=yellow]Warning:[/COLOR] Advanced settings can contain "
+        "device-specific paths, network credentials and playback settings.[CR][CR]"
+        "Only restore them on a compatible Kodi installation.",
         nolabel="No", yeslabel="Yes"
     )
 
@@ -481,6 +592,8 @@ def backup_config():
             backup_copy(os.path.join(user_path, gui_file), os.path.join(backup_dir, gui_file))
         if include_favs:
             backup_copy(favs_source, os.path.join(backup_dir, fav_file))
+        if include_advanced:
+            backup_copy(advanced_source, os.path.join(backup_dir, advanced_file))
 
         temp_zip = zip_path + ".tmp"
         try:
@@ -508,7 +621,6 @@ def backup_config():
 
 
 def write_restored_skin_color(gui_path, color_name):
-    """Persist the selected skin color without relying on Kodi shutdown."""
     if not os.path.isfile(gui_path):
         raise IOError("Kodi GUI settings file not found: %s" % gui_path)
     tree = ET.parse(gui_path)
@@ -536,14 +648,24 @@ def write_restored_skin_color(gui_path, color_name):
 # -------------------------------------------------
 # USER-CONFIG RESTORE FUNCTION
 # -------------------------------------------------
-def restore_config():
+def restore_config(selected_filename=None):
     base_backup_dir = get_backup_subdir("User_Configs")
-    zip_path = dialog.browseSingle(1, "Choose Backup To Restore", "", ".zip", False, False, base_backup_dir)
-    if not zip_path:
+    backups = sorted((name for name in os.listdir(base_backup_dir)
+                      if name.lower().endswith('.zip')
+                      and os.path.isfile(os.path.join(base_backup_dir, name))),
+                     key=str.casefold)
+    if selected_filename is None:
+        if not backups:
+            dialog.ok("Restore Backup", "No backups found in User_Configs.[CR]Import a backup first.")
+            return
+        index = dialog.select("Choose Backup To Restore", backups)
+        if index < 0:
+            return
+        selected_filename = backups[index]
+    if selected_filename not in backups:
+        dialog.ok("Restore Error", "Backup not found in User_Configs.")
         return
-    if not zip_path.lower().endswith(".zip"):
-        dialog.ok("Restore Error", "Selected file is not a ZIP archive.")
-        return
+    zip_path = os.path.join(base_backup_dir, selected_filename)
 
     selected_backup = os.path.basename(zip_path)
     extract_path = tempfile.mkdtemp(prefix="fentastic_restore_")
@@ -706,34 +828,55 @@ def export_config():
 # -------------------------------------------------
 def import_config():
     zip_path = dialog.browseSingle(1, "Select FENtastic Plus Backup ZIP", "", ".zip", False, False)
-
     if not zip_path:
         return
-
     if not zip_path.lower().endswith(".zip"):
         dialog.ok("Import Error", "Selected file is not a ZIP archive.")
         return
 
     base_backup_dir = get_backup_subdir("User_Configs")
-    ensure_dir(base_backup_dir)
-
-    backup_name = os.path.basename(zip_path)
+    backup_name = os.path.basename(zip_path.replace('\\', '/'))
     final_dst = os.path.join(base_backup_dir, backup_name)
-
-    if os.path.exists(final_dst):
-        overwrite = dialog.yesno("Backup Exists",f"A backup named '{backup_name}' already exists.\n\nOverwrite it?")
-        if not overwrite:
-            return
-        os.remove(final_dst)
-
-    try:
-        copy_file(zip_path, final_dst)
-    except Exception as e:
-        dialog.ok("Import Error", f"Failed to import backup:\n{e}")
+    if os.path.normcase(os.path.abspath(zip_path)) == os.path.normcase(os.path.abspath(final_dst)):
+        dialog.ok("Import Backup", "This backup is already in User_Configs.")
         return
 
-    if dialog.yesno("Import Complete",f"Backup '{backup_name}' imported successfully.\n\nRestore it now?"):
-        restore_config()
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as archive:
+            if archive.testzip() is not None:
+                raise ValueError('ZIP integrity check failed')
+            names = set(archive.namelist())
+            if not any(n.startswith('skin_files/') and n.lower().endswith('.xml') for n in names):
+                raise ValueError('Missing skin configuration files')
+            if not any(n.startswith('skin_settings/') for n in names):
+                raise ValueError('Missing skin settings')
+
+        if os.path.exists(final_dst) and not dialog.yesno(
+                "Backup Exists", "A backup named '%s' already exists.[CR][CR]Overwrite it?" % backup_name):
+            return
+
+        staged = final_dst + '.import_tmp'
+        try:
+            if os.path.exists(staged):
+                os.remove(staged)
+            if not xbmcvfs.copy(zip_path, staged) or not os.path.isfile(staged):
+                raise OSError('Unable to copy backup into User_Configs')
+            with zipfile.ZipFile(staged) as archive:
+                if archive.testzip() is not None:
+                    raise ValueError('Copied ZIP failed integrity check')
+            os.replace(staged, final_dst)
+        finally:
+            if os.path.exists(staged):
+                os.remove(staged)
+    except Exception as exc:
+        xbmc.log('FENtastic Plus: import failed: %s' % exc, xbmc.LOGERROR)
+        dialog.ok("Import Error", "Failed to import backup:[CR]%s" % exc)
+        return
+
+    if dialog.yesno("Import Complete",
+                    "Backup '%s' saved in User_Configs.[CR][CR]Restore it now?" % backup_name,
+                    nolabel="No", yeslabel="Yes"):
+        restore_config(backup_name)
 
 
 # -------------------------------------------------
@@ -834,7 +977,7 @@ def load_all_menu_labels():
 # PRE-MADE CONFIGURATIONS
 # -------------------------------------------------
 def preconfig_addon_notinstalled(addon):
-	dialog.notification("FENtastic Plus", f"{addon} must be installed to use this pre-config.", addon_icon, 5000)
+	dialog.notification("FENtastic Plus", f"{addon} must be installed to use this preset.", addon_icon, 5000)
 	
 def run_pre_config_mode(config):
     config = str(config or "").strip().lower()
@@ -864,22 +1007,22 @@ def run_pre_config_mode(config):
     selected = configs.get(config)
 
     if not selected:
-        dialog.ok("FENtastic Plus", "The selected pre-configuration is not available.")
+        dialog.ok("FENtastic Plus", "The selected preset is not available.")
         return
 
     mode_label = selected["label"]
     cfg_src = selected["cfg"]
     db_src = selected["db"]
 
-    if not dialog.yesno("FENtastic Plus", f"Are you sure you want to apply the '[COLOR gold]{mode_label}[/COLOR]' pre-configuration?[CR][CR]This will overwrite your current menus and widgets.", nolabel="No", yeslabel="Yes"):
+    if not dialog.yesno("FENtastic Plus", f"Are you sure you want to apply the '[COLOR gold]{mode_label}[/COLOR]' preset?[CR][CR]This will overwrite your current menus and widgets.", nolabel="No", yeslabel="Yes"):
         return
 
     if not os.path.isdir(cfg_src) or not os.path.isdir(db_src):
-        dialog.ok("FENtastic Plus", f"The files required for the '[COLOR gold]{mode_label}[/COLOR]' pre-configuration could not be found.")
+        dialog.ok("FENtastic Plus", f"The files required for the '[COLOR gold]{mode_label}[/COLOR]' preset could not be found.")
         return
 
     apply_pre_config(cfg_src, db_src, selected["search_provider"])
     load_all_menu_labels()
     xbmc.executebuiltin("Skin.SetBool(noiconsilhouettes)")
     xbmc.executebuiltin("ReloadSkin()")
-    dialog.notification("FENtastic Plus", f"{mode_label} config applied!", addon_icon, 3000)
+    dialog.notification("FENtastic Plus", f"{mode_label} preset applied!", addon_icon, 3000)

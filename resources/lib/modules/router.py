@@ -35,7 +35,7 @@ def routing():
 
         return widget_monitor(params.get("list_id"))
 
-    if "actions" in mode:
+    if mode.startswith("actions."):
         from modules import actions
 
         return exec("actions.%s(params)" % mode.split(".")[1])
@@ -348,6 +348,32 @@ def routing():
         return advanced_settings()
 
 
+    if mode == 'select_quick_preset_topbar':
+        from modules import quick_presets
+        return quick_presets.select_preset(direct=True)
+
+    # Quick presets are skin-only and never include Kodi GUI settings or favourites.
+    if mode in ('save_quick_preset', 'select_quick_preset', 'manage_quick_presets'):
+        from modules import quick_presets
+        return {
+            'save_quick_preset': quick_presets.save_preset,
+            'select_quick_preset': quick_presets.select_preset,
+            'manage_quick_presets': quick_presets.manage_presets,
+        }[mode]()
+
+    # Custom preset dialogs: select, manage, rename and delete.
+    if mode in ('apply_quick_preset', 'apply_quick_preset_direct', 'preset_actions', 'preset_rename', 'preset_delete'):
+        from modules import quick_presets
+        if mode in ('apply_quick_preset', 'apply_quick_preset_direct', 'preset_actions'):
+            try:
+                index = int(params.get('index', '-1'))
+            except (TypeError, ValueError):
+                index = -1
+            if mode in ('apply_quick_preset', 'apply_quick_preset_direct'):
+                return quick_presets.apply_preset(index, direct=(mode == 'apply_quick_preset_direct'))
+            return quick_presets.preset_actions(index)
+        return quick_presets.preset_action('rename' if mode == 'preset_rename' else 'delete')
+
     # Backup & Restore Custom Configs
     if mode == "backup_config":
         from modules.backup_restore import backup_config
@@ -419,6 +445,16 @@ def routing():
 
         return export_backup("favs_bkup", "favourites")
 
+
+    # Advanced Settings backup / restore / import / export
+    if mode in ("backup_advanced", "restore_advanced", "import_advanced", "export_advanced"):
+        from modules import backup_restore
+        return {
+            "backup_advanced": backup_restore.backup_advanced,
+            "restore_advanced": backup_restore.restore_advanced,
+            "import_advanced": backup_restore.import_advanced,
+            "export_advanced": backup_restore.export_advanced,
+        }[mode]()
 
     # Restore default GUI & Skin settings
     if mode == "restore_gui_dflt":

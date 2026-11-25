@@ -381,6 +381,11 @@ def choose_color():
 # ----------------------------------------------------------
 def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 	lookfeel = str(lookfeel or '').strip().lower()
+	# A manual Look & Feel change invalidates the previously active quick preset.
+	# Preset restoration does not call apply_lookfeel(), so it remains active.
+	if lookfeel in ('fenplus', 'hybrid', 'cinema', 'classic', 'estuary'):
+		from modules.quick_presets import clear_active_preset
+		clear_active_preset()
 	if not keep_artwork and lookfeel in SEARCH_BACKGROUND_DEFAULTS:
 		xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,special://skin/extras/search_backgrounds/%s)' % SEARCH_BACKGROUND_DEFAULTS[lookfeel])
 		xbmc.executebuiltin('Skin.SetString(SearchBackgroundBrightness,Medium)')
