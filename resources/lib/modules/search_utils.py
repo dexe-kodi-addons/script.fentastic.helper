@@ -126,11 +126,35 @@ class SPaths:
     def search_input(self, search_term=None):
         if not search_term or not search_term.strip():
             title = ("Search" if xbmcgui.getCurrentWindowId() == WINDOW_HOME else "New Search")
-            kb = xbmc.Keyboard("", title)
-            kb.doModal()
-            if not kb.isConfirmed():
-                return
-            search_term = kb.getText().strip()
+            home = xbmcgui.Window(WINDOW_HOME)
+            history = []
+            if not xbmc.getCondVisibility('Skin.HasSetting(HideKeyboardSearchHistory)'):
+                try:
+                    limit = int(xbmc.getInfoLabel('Skin.String(searchhistory.limit)'))
+                except ValueError:
+                    limit = 5
+                history = [term for _, term in self.fetch_all_spaths()[:max(0, min(limit, MAX_HISTORY_ITEMS))]]
+
+            home.clearProperty('Fentastic.KeyboardHistory.Selected')
+            try:
+                for index, term in enumerate(history, 1):
+                    home.setProperty(f'Fentastic.KeyboardHistory.{index}', term)
+                if history:
+                    home.setProperty('Fentastic.KeyboardHistory.Active', 'true')
+                kb = xbmc.Keyboard("", title)
+                kb.doModal()
+                if not kb.isConfirmed():
+                    return
+                selected = home.getProperty('Fentastic.KeyboardHistory.Selected')
+                if selected.isdigit() and 1 <= int(selected) <= len(history):
+                    search_term = history[int(selected) - 1].strip()
+                else:
+                    search_term = kb.getText().strip()
+            finally:
+                home.clearProperty('Fentastic.KeyboardHistory.Active')
+                home.clearProperty('Fentastic.KeyboardHistory.Selected')
+                for index in range(1, MAX_HISTORY_ITEMS + 1):
+                    home.clearProperty(f'Fentastic.KeyboardHistory.{index}')
             if not search_term:
                 return
 
