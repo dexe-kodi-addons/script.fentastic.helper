@@ -4,49 +4,59 @@ import xbmc, xbmcgui
 # from modules.logger import logger
 
 
+def get_stack_label(window, stack_id):
+    for suffix in range(666, 673):
+        try:
+            return window.getControl(int(stack_id + str(suffix)))
+        except RuntimeError:
+            continue
+    return None
+
+
 def widget_monitor(list_id):
-    if len(list_id) != 5:
+    try:
+        _widget_monitor(list_id)
+    except RuntimeError:
+        # A skin reload or window close can invalidate GUI controls.
+        return
+
+
+def _widget_monitor(list_id):
+    if not isinstance(list_id, str) or len(list_id) != 5 or not list_id.isdigit():
         return
     monitor = xbmc.Monitor()
-    window = None
     try:
-        delay = float(xbmc.getInfoLabel("Skin.String(category_widget_delay)")) / 1000
-    except:
-        delay = 0.75
+        delay = max(0, int(xbmc.getInfoLabel("Skin.String(category_widget_delay)"))) / 1000.0
+    except (TypeError, ValueError, OverflowError):
+        delay = 0.0
     display_delay = (xbmc.getInfoLabel("Skin.HasSetting(category_widget_display_delay)") == "True")
     stack_id = list_id + "1"
-    poster_toggle, landscape_toggle = True, False
     while not monitor.abortRequested():
         window_id = xbmcgui.getCurrentWindowId()
         if window_id not in [10000, 11121]:
             break
-        else:
-            window = xbmcgui.Window(window_id)
-            try:
-                stack_control = window.getControl(int(stack_id))
-            except RuntimeError:
-                return
-            stack_label_control = (
-                window.getControl(int(stack_id + "666"))
-                or window.getControl(int(stack_id + "667"))
-                or window.getControl(int(stack_id + "668"))
-                or window.getControl(int(stack_id + "669"))
-                or window.getControl(int(stack_id + "670"))
-                or window.getControl(int(stack_id + "671"))
-                or window.getControl(int(stack_id + "672"))
-            )
-        monitor.waitForAbort(0.25)
+        if monitor.waitForAbort(0.25) or xbmcgui.getCurrentWindowId() != window_id:
+            return
+        window = xbmcgui.Window(window_id)
         if list_id != str(window.getFocusId()):
             break
         last_path = window.getProperty("fentastic.%s.path" % list_id)
         cpath_path = xbmc.getInfoLabel("ListItem.FolderPath")
-        if last_path == cpath_path or xbmc.getCondVisibility("System.HasActiveModalDialog"):
+        if not cpath_path or last_path == cpath_path or xbmc.getCondVisibility("System.HasActiveModalDialog"):
             continue
+        # Resolve the controls only when there is an actual category change.
+        # Do not repeatedly probe GUI controls while focus is stationary.
+        window.getControl(int(stack_id))
+        stack_label_control = get_stack_label(window, stack_id)
+        if stack_label_control is None:
+            return
         switch_widget = True
         countdown = delay
-        while not monitor.abortRequested() and countdown >= 0 and switch_widget:
-            monitor.waitForAbort(0.25)
-            countdown -= 0.25
+        while not monitor.abortRequested() and countdown > 0 and switch_widget:
+            interval = min(0.25, countdown)
+            if monitor.waitForAbort(interval) or xbmcgui.getCurrentWindowId() != window_id:
+                return
+            countdown -= interval
             if list_id != str(window.getFocusId()):
                 switch_widget = False
             if last_path == cpath_path:
@@ -57,33 +67,36 @@ def widget_monitor(list_id):
                 switch_widget = False
             if xbmcgui.getCurrentWindowId() not in [10000, 11121]:
                 switch_widget = False
-            widget_label = xbmc.getInfoLabel("ListItem.Label")
-            if display_delay:
-                stack_label_control.setLabel("Loading [COLOR accent_color][B]{}[/B][/COLOR] in [B]%0.2f[/B] seconds".format(widget_label) % (countdown))
-        if switch_widget:
-            position = int(xbmc.getInfoLabel("Container(%s).Position" % list_id))
+            if display_delay and switch_widget:
+                widget_label = xbmc.getInfoLabel("ListItem.Label")
+                stack_label_control.setLabel("Loading [COLOR accent_color][B]{}[/B][/COLOR] in [B]%0.2f[/B] seconds".format(widget_label) % max(0, countdown))
+        if monitor.abortRequested() or xbmcgui.getCurrentWindowId() != window_id:
+            return
+        if (switch_widget and list_id == str(window.getFocusId())
+                and xbmc.getInfoLabel("ListItem.FolderPath") == cpath_path
+                and window.getProperty("fentastic.%s.path" % list_id) == last_path
+                and not xbmc.getCondVisibility("System.HasActiveModalDialog")):
             cpath_label = xbmc.getInfoLabel("ListItem.Label")
             stack_label_control.setLabel(cpath_label)
-            window.setProperty("fentastic.%s.label" % list_id, cpath_label)
+            if window.getProperty("fentastic.%s.label" % list_id) != cpath_label:
+                window.setProperty("fentastic.%s.label" % list_id, cpath_label)
             window.setProperty("fentastic.%s.path" % list_id, cpath_path)
-            monitor.waitForAbort(0.2)
+            if monitor.waitForAbort(0.2) or xbmcgui.getCurrentWindowId() != window_id:
+                return
             update_wait_time = 0
             while (xbmc.getCondVisibility("Container(%s).IsUpdating" % stack_id) and not update_wait_time > 3):
-                monitor.waitForAbort(0.10)
+                if monitor.waitForAbort(0.10) or xbmcgui.getCurrentWindowId() != window_id:
+                    return
                 update_wait_time += 0.10
-            monitor.waitForAbort(0.50)
+            if monitor.waitForAbort(0.50) or xbmcgui.getCurrentWindowId() != window_id:
+                return
             try:
-                stack_control.selectItem(0)
+                window = xbmcgui.Window(window_id)
+                if (window.getProperty("fentastic.%s.path" % list_id) == cpath_path
+                        and str(window.getFocusId()) != stack_id):
+                    window.getControl(int(stack_id)).selectItem(0)
             except:
                 pass
         else:
             stack_label_control.setLabel(window.getProperty("fentastic.%s.label" % list_id))
             monitor.waitForAbort(0.25)
-    try:
-        del monitor
-    except:
-        pass
-    try:
-        del window
-    except:
-        pass

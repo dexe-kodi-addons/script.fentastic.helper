@@ -2,12 +2,10 @@ import os
 import json
 import shutil
 import sqlite3
+import tempfile
 import xbmc, xbmcaddon, xbmcgui, xbmcvfs
 import xml.etree.ElementTree as ET
-from xml.dom import minidom
 
-KEYMAP_LOCATION = "special://userdata/keymaps/"
-POSSIBLE_KEYMAP_NAMES = ["gen.xml", "keyboard.xml", "keymap.xml"]
 
 
 translatePath   = xbmcvfs.translatePath
@@ -27,10 +25,6 @@ db_path         = translatePath('special://database/')
 packages        = os.path.join(addons_path, 'packages/')
 thumbnails      = os.path.join(user_path, 'Thumbnails')
 skin_path       = translatePath('special://skin/')
-
-#Advanced Settings
-advancedsettings_blank = os.path.join(resources, 'advancedsettings/advancedsettings.xml')
-advancedsettings_xml =  os.path.join(user_path, 'advancedsettings.xml')
 
 #Backup/Restore Variables
 data_path = os.path.join(user_path, 'addon_data/')
@@ -59,7 +53,7 @@ def copy_file(src, dst):
 # Fix black screen  
 def fix_black_screen():
     if xbmc.getCondVisibility("Skin.HasSetting(TrailerPlaying)"):
-        xbmc.executebuiltin("Skin.ToggleSetting(TrailerPlaying)")
+        xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
 
 # Force close Kodi
 def force_close():
@@ -69,171 +63,132 @@ def force_close():
 # -------------------------------------------------
 # Keymap Backup Helpers
 # -------------------------------------------------
-def make_backup(keymap_path):
-    backup_path = f"{keymap_path}.backup"
-    if not xbmcvfs.exists(backup_path):
-        xbmcvfs.copy(keymap_path, backup_path)
-
-def restore_from_backup(keymap_path):
-    backup_path = f"{keymap_path}.backup"
-    if xbmcvfs.exists(backup_path):
-        xbmcvfs.delete(keymap_path)
-        xbmcvfs.rename(backup_path, keymap_path)
-
-
-# -------------------------------------------------
-# Keymaps
-# -------------------------------------------------
-def get_all_existing_keymap_paths():
-    existing_paths = []
-    for name in POSSIBLE_KEYMAP_NAMES:
-        path = xbmcvfs.translatePath(f"special://profile/keymaps/{name}")
-        if xbmcvfs.exists(path):
-            existing_paths.append(path)
-    return existing_paths
-
-def create_new_keymap_file():
-    default_keymap_name = "gen.xml"
-    new_keymap_path = xbmcvfs.translatePath(f"{KEYMAP_LOCATION}{default_keymap_name}")
-    root = ET.Element("keymap")
-    tree = ET.ElementTree(root)
-    tree.write(new_keymap_path)
-    return new_keymap_path
-
 def modify_keymap():
-    keymap_paths = get_all_existing_keymap_paths()
-    if not keymap_paths:
-        new_keymap_path = create_new_keymap_file()
-        keymap_paths = [new_keymap_path]
-    setting_value = xbmc.getCondVisibility("Skin.HasSetting(Enable.OneClickTrailers)")
-    for keymap_path in keymap_paths:
-        if not setting_value:
-            restore_from_backup(keymap_path)
-            continue
-        make_backup(keymap_path)
-        tree = ET.parse(keymap_path)
-        root = tree.getroot()
+    from modules.keymaps import modify_keymap as update_keymap
 
-        def has_play_trailer_tag(tag):
-            return tag.text == "RunScript(script.fentastic.helper, mode=play_trailer)"
-
-        play_pause_tags = root.findall(".//play_pause[@mod='longpress']")
-        t_key_tags = root.findall(".//t")
-        global_tag = root.find("global")
-        if global_tag is None:
-            global_tag = ET.SubElement(root, "global")
-        keyboard_tag = global_tag.find("keyboard")
-        if keyboard_tag is None:
-            keyboard_tag = ET.SubElement(global_tag, "keyboard")
-        if setting_value:
-            if t_key_tags:
-                t_key_tags[0].text = "RunScript(script.fentastic.helper, mode=play_trailer)"
-                for tag in t_key_tags[1:]:
-                    keyboard_tag.remove(tag)
-            else:
-                t_key_tag = ET.SubElement(keyboard_tag, "t")
-                t_key_tag.text = "RunScript(script.fentastic.helper, mode=play_trailer)"
-            if play_pause_tags:
-                play_pause_tags[0].text = "RunScript(script.fentastic.helper, mode=play_trailer)"
-                for tag in play_pause_tags[1:]:
-                    keyboard_tag.remove(tag)
-            else:
-                play_pause_tag = ET.SubElement(keyboard_tag, "play_pause", mod="longpress")
-                play_pause_tag.text = ("RunScript(script.fentastic.helper, mode=play_trailer)")
-        else:
-            for tag_list in [play_pause_tags, t_key_tags]:
-                for tag in tag_list:
-                    if has_play_trailer_tag(tag):
-                        keyboard_tag.remove(tag)
-        xml_string = ET.tostring(root, encoding="utf-8").decode("utf-8")
-        pretty_xml = minidom.parseString(xml_string).toprettyxml(indent="  ")
-        pretty_xml = "\n".join([line for line in pretty_xml.split("\n") if line.strip()])
-        with xbmcvfs.File(keymap_path, "w") as xml_file:
-            xml_file.write(pretty_xml)
-    xbmc.executebuiltin("Action(reloadkeymaps)")
+    return update_keymap()
 
 
 # -------------------------------------------------
-# Set background image
-# -------------------------------------------------   
+# Select artwork (None, bundled images or custom files)
+# -------------------------------------------------
+ARTWORK_NONE = "None"
+ARTWORK_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
+
+
+def _artwork_directory(path):
+    return path if path.endswith(("/", "\\")) else path + "/"
+
+
+def _bundled_artwork_path(path, default_dir):
+    """Return a portable special:// path for artwork inside the bundled folder."""
+    if not path:
+        return None
+    base = os.path.normpath(xbmcvfs.translatePath(default_dir))
+    candidate = os.path.normpath(xbmcvfs.translatePath(path))
+    try:
+        relative = os.path.relpath(candidate, base)
+    except ValueError:
+        # A different drive on Windows, for example.
+        return None
+    if relative == ".":
+        return default_dir
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return None
+    return default_dir + relative.replace(os.sep, "/")
+
+
+def _artwork_listitem(label, image):
+    item = xbmcgui.ListItem(label)
+    item.setArt({"icon": image, "thumb": image})
+    return item
+
+
+def _choose_artwork(dialog_title, default_dir, last_dir):
+    """Show None first in every folder, with thumbnails and external browsing."""
+    bundled_last = _bundled_artwork_path(last_dir, default_dir)
+    current_dir = _artwork_directory(bundled_last or default_dir)
+    if not xbmcvfs.exists(current_dir):
+        current_dir = default_dir
+    while True:
+        entries = [
+            (ARTWORK_NONE, "none", None, "DefaultAddonNone.png"),
+            ("Browse...", "browse", None, "DefaultAddSource.png"),
+        ]
+        if current_dir != default_dir:
+            parent_dir = current_dir.rstrip("/").rsplit("/", 1)[0] + "/"
+            entries.append(("..", "folder", parent_dir, "DefaultFolderBack.png"))
+
+        folders, files = xbmcvfs.listdir(current_dir)
+        for folder in sorted(folders, key=str.casefold):
+            folder = folder.rstrip("/\\")
+            if folder not in (".", ".."):
+                entries.append((folder, "folder", current_dir + folder + "/", "DefaultFolder.png"))
+        for filename in sorted(files, key=str.casefold):
+            if filename.lower().endswith(ARTWORK_EXTENSIONS):
+                path = current_dir + filename
+                entries.append((filename, "image", path, path))
+
+        items = [_artwork_listitem(label, image) for label, _, _, image in entries]
+        choice = dialog.select(dialog_title, items, useDetails=True)
+        if choice < 0 or choice >= len(entries):
+            return None
+        _, action, path, _ = entries[choice]
+        if action == "none":
+            return ARTWORK_NONE
+        if action == "folder":
+            current_dir = path
+            continue
+        if action == "image":
+            return path
+
+        # Keep Kodi's native file browser for local, network and other sources.
+        start_dir = current_dir if bundled_last or not last_dir else _artwork_directory(last_dir)
+        selected = dialog.browse(2, dialog_title, "files", "|".join(ARTWORK_EXTENSIONS),
+                                 False, False, start_dir, False)
+        if selected and selected.lower().endswith(ARTWORK_EXTENSIONS):
+            return selected
+        # Cancelling the browser returns to the artwork chooser.
+
+
+def _set_artwork(skin_string, last_dir_string, dialog_title, default_dir):
+    last_dir = xbmc.getInfoLabel(f"Skin.String({last_dir_string})")
+    image_file = _choose_artwork(dialog_title, default_dir, last_dir)
+    if image_file is None:
+        return
+    if image_file == ARTWORK_NONE:
+        # An empty string would reactivate the skin's default artwork.
+        xbmc.executebuiltin(f"Skin.SetString({skin_string},{ARTWORK_NONE})")
+        return
+
+    # Store bundled paths portably; preserve custom local or network paths.
+    bundled_file = _bundled_artwork_path(image_file, default_dir)
+    stored_path = bundled_file or xbmcvfs.translatePath(image_file)
+    if "://" in stored_path:
+        folder = stored_path.rsplit("/", 1)[0] + "/"
+    else:
+        folder = _artwork_directory(os.path.dirname(stored_path))
+
+    xbmc.executebuiltin(f"Skin.SetString({last_dir_string},{folder})")
+    xbmc.executebuiltin(f"Skin.SetString({skin_string},{stored_path})")
+
+
 def set_image(target="other"):
     default_background_dir = "special://skin/extras/backgrounds/"
     settings = {
-        "home": ("HomeCustomBackground", "LastHomeBackgroundDir", "Choose Home Screen Background Image"),
-        "other": ("CustomBackground", "LastBackgroundDir", "Choose Background Image for Other Windows"),
-        "search": ("SearchResultsBackground", "LastSearchBackgroundDir", "Choose Search Results Background"),
+        "home": ("HomeCustomBackground", "LastHomeBackgroundDir",
+                 "Choose Home Screen Background Image", default_background_dir),
+        "other": ("CustomBackground", "LastBackgroundDir",
+                  "Choose Background Image for Other Windows", default_background_dir),
+        "search": ("SearchResultsBackground", "LastSearchBackgroundDir",
+                   "Choose Search Results Background", "special://skin/extras/search_backgrounds/"),
     }
-    skin_string, last_dir_string, dialog_title = settings.get(target, settings["other"])
-
-    # Retrieve last-used directory
-    last_dir = xbmc.getInfoLabel(f"Skin.String({last_dir_string})")
-
-    # Fallback default
-    if not last_dir:
-        last_dir = "special://skin/extras/search_backgrounds/" if target == "search" else default_background_dir
-
-    # Ensure trailing slash
-    if not last_dir.endswith(("/", "\\")):
-        last_dir += "/"
-
-    # Start browser in last_dir
-    image_file = xbmcgui.Dialog().browse(2, dialog_title, "files", ".jpg|.jpeg|.png|.bmp", False, False, last_dir, False)
-
-    if image_file and image_file.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
-
-        translated_file = xbmcvfs.translatePath(image_file)
-        translated_default_dir = xbmcvfs.translatePath("special://skin/extras/search_backgrounds/" if target == "search" else default_background_dir)
-
-        # If chosen from the skin backgrounds folder, store special:// path
-        # If chosen outside Kodi, store the OS path
-        if translated_file.startswith(translated_default_dir):
-            stored_path = image_file
-            folder = image_file.rsplit("/", 1)[0] + "/"
-        else:
-            stored_path = translated_file
-            folder = os.path.dirname(translated_file)
-            if not folder.endswith(("/", "\\")):
-                folder += os.sep
-
-        xbmc.executebuiltin(f"Skin.SetString({last_dir_string},{folder})")
-        xbmc.executebuiltin(f"Skin.SetString({skin_string},{stored_path})")
+    return _set_artwork(*settings.get(target, settings["other"]))
 
 
-# -------------------------------------------------
-# Set home screen logo
-# -------------------------------------------------
 def set_image_logo():
-    default_logo_dir = "special://skin/extras/logos/"
-
-    # Retrieve last-used directory
-    last_dir = xbmc.getInfoLabel("Skin.String(LastLogoDir)")
-
-    # Fallback default
-    if not last_dir:
-        last_dir = default_logo_dir
-
-    # Ensure trailing slash
-    if not last_dir.endswith(("/", "\\")):
-        last_dir += "/"
-
-    # Start browser IN last_dir
-    image_file = xbmcgui.Dialog().browse(2, "Choose Custom Home Screen Logo", "files", ".jpg|.jpeg|.png|.bmp", False, False, last_dir, False)
-
-    if image_file and image_file.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
-
-        translated_file = xbmcvfs.translatePath(image_file)
-        translated_default_dir = xbmcvfs.translatePath(default_logo_dir)
-
-        # If chosen from the skin logo folder, store special:// path
-        # If chosen outside Kodi, store the OS path
-        if translated_file.startswith(translated_default_dir):
-            stored_path = image_file
-            folder = image_file.rsplit("/", 1)[0] + "/"
-            xbmc.executebuiltin(f"Skin.SetString(LastLogoDir,{folder})")
-        else:
-            stored_path = translated_file
-
-        xbmc.executebuiltin(f"Skin.SetString(Customlogo,{stored_path})")
+    return _set_artwork("CustomLogo", "LastLogoDir", "Choose Custom Home Screen Logo",
+                        "special://skin/extras/logos/")
 
 
 # -------------------------------------------------
@@ -383,11 +338,24 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 	lookfeel = str(lookfeel or '').strip().lower()
 	# A manual Look & Feel change invalidates the previously active quick preset.
 	# Preset restoration does not call apply_lookfeel(), so it remains active.
-	if lookfeel in ('fenplus', 'hybrid', 'cinema', 'classic', 'estuary'):
+	valid_lookfeels = ('fenplus', 'hybrid', 'cinema', 'classic', 'estuary', 'confluence')
+	if lookfeel in valid_lookfeels:
 		from modules.quick_presets import clear_active_preset
 		clear_active_preset()
+		# Applying a built-in look & feel restores its panel defaults.
+		# FENtastic Plus uses 40% opacity; Estuary remains opt-out and other
+		# compatible layouts remain opt-in, with the original opacity default.
+		xbmc.executebuiltin('Skin.Reset(UseEstuaryMainMenuPanel)', True)
+		xbmc.executebuiltin('Skin.Reset(DisableEstuaryMainMenuPanel)', True)
+		if lookfeel == 'fenplus':
+			xbmc.executebuiltin('Skin.SetBool(UseEstuaryMainMenuPanel)', True)
+			xbmc.executebuiltin('Skin.SetString(MainMenuPanelOpacity,40%)', True)
+		else:
+			xbmc.executebuiltin('Skin.Reset(MainMenuPanelOpacity)', True)
+		if lookfeel != "confluence":
+			xbmc.executebuiltin("Skin.Reset(ConfluenceLookFeel)", True)
 	if not keep_artwork and lookfeel in SEARCH_BACKGROUND_DEFAULTS:
-		xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,special://skin/extras/search_backgrounds/%s)' % SEARCH_BACKGROUND_DEFAULTS[lookfeel])
+		xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,%s)' % search_background_path(SEARCH_BACKGROUND_DEFAULTS[lookfeel]))
 		xbmc.executebuiltin('Skin.SetString(SearchBackgroundBrightness,Medium)')
 		xbmc.executebuiltin('Skin.SetString(SearchBackgroundOpacity,Off)')
 
@@ -427,7 +395,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundDiffuseBrightness,Off)')
 			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundBrightness,Medium)')
 			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundDiffuseBrightness,Off)')
-			xbmc.executebuiltin('Skin.Reset(customlogo)')
+			xbmc.executebuiltin('Skin.SetString(customlogo,Default)')
 
 		xbmc.executebuiltin('Skin.Reset(noiconmainmenu)')
 		xbmc.executebuiltin('Skin.SetBool(NoHighlightMainMenu)')
@@ -448,7 +416,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 
 	elif lookfeel == 'cinema':
 		if not keep_artwork:
-			xbmc.executebuiltin('Skin.SetString(homecustombackground,special://skin/extras/backgrounds/kodi/kodi9.jpg)')
+			xbmc.executebuiltin('Skin.SetString(homecustombackground,"special://skin/extras/backgrounds/various/background (12).jpg")')
 			xbmc.executebuiltin('Skin.SetString(custombackground,special://skin/extras/backgrounds/various/background (12).jpg)')
 			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundBrightness,Medium)')
 			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundDiffuseBrightness,Off)')
@@ -461,7 +429,6 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(FENtasticHybrid)')
 		xbmc.executebuiltin('Skin.Reset(ClassicFENtastic)')
 		xbmc.executebuiltin('Skin.Reset(EstuaryLookFeel)')
-		xbmc.executebuiltin('ReloadSkin()')
 		
 		if not keep_color:
                     set_skin_color(color='Monochrome', reload_skin=False, show_notification=False)
@@ -476,7 +443,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundDiffuseBrightness,Off)')
 			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundBrightness,Medium)')
 			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundDiffuseBrightness,Off)')
-			xbmc.executebuiltin('Skin.Reset(customlogo)')
+			xbmc.executebuiltin('Skin.SetString(customlogo,Default)')
 
 		xbmc.executebuiltin('Skin.Reset(noiconmainmenu)')
 		xbmc.executebuiltin('Skin.SetBool(HideMainMenuDivider)')
@@ -503,7 +470,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundDiffuseBrightness,100%)')
 			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundBrightness,Medium)')
 			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundDiffuseBrightness,100%)')
-			xbmc.executebuiltin('Skin.Reset(customlogo)')
+			xbmc.executebuiltin('Skin.SetString(customlogo,Default)')
 
 		xbmc.executebuiltin('Skin.SetBool(noiconmainmenu)')
 		xbmc.executebuiltin('Skin.SetBool(HideMainMenuDivider)')
@@ -523,21 +490,51 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
                     xbmc.executebuiltin('ReloadSkin()')
                     return True
 
-	xbmc.log(f'FENtastic: Invalid Look & Feel preset {lookfeel}', xbmc.LOGERROR)
+
+	elif lookfeel == 'confluence':
+		if not keep_artwork:
+			xbmc.executebuiltin('Skin.SetString(custombackground,special://skin/extras/backgrounds/confluence_settings.jpg)')
+			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundBrightness,Medium)')
+			xbmc.executebuiltin('Skin.SetString(DefaultBackgroundDiffuseBrightness,Off)')
+			xbmc.executebuiltin('Skin.SetString(homecustombackground,special://skin/extras/backgrounds/confluence.jpg)')
+			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundBrightness,Highest)')
+			xbmc.executebuiltin('Skin.SetString(DefaultHomeBackgroundDiffuseBrightness,Off)')
+			xbmc.executebuiltin('Skin.SetString(customlogo,special://skin/extras/logos/kodi_logo.png)')
+		for setting in ('FENtasticHybrid', 'CinemaLookFeel', 'ClassicFENtastic', 'EstuaryLookFeel'):
+			xbmc.executebuiltin('Skin.Reset(%s)' % setting)
+		xbmc.executebuiltin('Skin.Reset(StockEstuaryVideoOSD)', True)
+		xbmc.executebuiltin('Skin.SetBool(ConfluenceLookFeel)', True)
+		from modules.cpath_maker import invalidate_stacked_widgets
+		invalidate_stacked_widgets()
+		if not keep_color:
+			set_skin_color(color='Sapphire', reload_skin=False, show_notification=False)
+
+	# All successful choices, including Keep Current Color, must reload.
+	if lookfeel in valid_lookfeels:
+		xbmc.executebuiltin('ReloadSkin()')
+		return True
+
+	xbmc.log(f'FENtastic: Invalid Look & Feel style {lookfeel}', xbmc.LOGERROR)
 	return False
 
 
 SEARCH_BACKGROUND_DEFAULTS = {
-    'fenplus': 'search (8).jpg',
-    'classic': 'search (8).jpg',
-    'hybrid': 'search (14).png',
-    'cinema': 'search (1).jpg',
-    'estuary': 'search (15).png',
+    'fenplus': 'redblur.jpg',
+    'classic': 'redblur.jpg',
+    'hybrid': 'pattern6.png',
+    'cinema': 'pattern6.png',
+    'estuary': 'pattern6.png',
+    'confluence': 'confluence.jpg',
 }
 
 
+def search_background_path(filename):
+    folder = 'backgrounds' if filename in ('confluence.jpg', 'pattern6.png', 'redblur.jpg') else 'search_backgrounds'
+    return 'special://skin/extras/%s/%s' % (folder, filename)
+
+
 def current_search_background_default():
-    for setting, preset in [('CinemaLookFeel', 'cinema'), ('EstuaryLookFeel', 'estuary'),
+    for setting, preset in [('ConfluenceLookFeel', 'confluence'), ('CinemaLookFeel', 'cinema'), ('EstuaryLookFeel', 'estuary'),
                             ('FENtasticHybrid', 'hybrid'), ('ClassicFENtastic', 'classic')]:
         if xbmc.getCondVisibility('Skin.HasSetting(%s)' % setting):
             return SEARCH_BACKGROUND_DEFAULTS[preset]
@@ -546,7 +543,7 @@ def current_search_background_default():
 
 def reset_search_background():
     filename = current_search_background_default()
-    xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,special://skin/extras/search_backgrounds/%s)' % filename)
+    xbmc.executebuiltin('Skin.SetString(SearchResultsBackground,%s)' % search_background_path(filename))
     xbmc.executebuiltin('Skin.SetString(SearchBackgroundBrightness,Medium)')
     xbmc.executebuiltin('Skin.SetString(SearchBackgroundOpacity,Off)')
     return True
@@ -620,13 +617,14 @@ def prepare_cinema_sections():
 	database_file = os.path.join(addon_data, 'script.fentastic.helper', 'cpath_cache.db')
 	try:
 		connection = sqlite3.connect(database_file)
+		from modules.item_visibility import enabled_sql, widget_has_active_content
 		cursor = connection.cursor()
 		for section_id, setting_id in sections:
 			result = cursor.execute(
-				'SELECT 1 FROM custom_paths WHERE cpath_setting LIKE ? LIMIT 1',
+				'SELECT cpath_type, cpath_path FROM custom_paths WHERE cpath_setting LIKE ?' + enabled_sql(connection),
 				('%s.widget.%%' % section_id,),
-			).fetchone()
-			if result:
+			).fetchall()
+			if any(widget_has_active_content(kind, path) for kind, path in result):
 				xbmc.executebuiltin('Skin.SetBool(%s)' % setting_id)
 			else:
 				xbmc.executebuiltin('Skin.Reset(%s)' % setting_id)
@@ -779,28 +777,82 @@ def _pretty_print(current, parent=None, index=-1, depth=0):
         if index == len(parent) - 1:
             current.tail = '\n' + ('\t' * (depth - 1))
 
-#Enable/Disable kodi splash            
-def splash(on_off):
-    if not xbmcvfs.exists(advancedsettings_xml): #If advacnedsettings.xml does not exist copy blank file
-        shutil.copyfile(advancedsettings_blank, advancedsettings_xml)
-    if xbmcvfs.exists(advancedsettings_xml):
-        tree = ET.parse(advancedsettings_xml) #Parse Advancedsettings.xml
+# Enable/disable Kodi splash using the effective advancedsettings.xml.
+def _splash_path():
+    profile = translatePath('special://profile/advancedsettings.xml')
+    master = translatePath('special://masterprofile/advancedsettings.xml')
+    # Kodi falls back to the master profile if the active profile has no file.
+    return master if not os.path.exists(profile) and os.path.exists(master) else profile
+
+
+def _read_splash_settings(path):
+    if not os.path.exists(path):
+        return ET.ElementTree(ET.Element('advancedsettings'))
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+    tree = ET.parse(path, parser=parser)
+    if tree.getroot().tag.lower() != 'advancedsettings':
+        raise ValueError('Invalid advancedsettings.xml root')
+    return tree
+
+
+def _splash_disabled(tree):
+    value = tree.getroot().findtext('splash', default='') or ''
+    return value.strip().lower() in ('false', 'no', 'off', 'disabled', '0')
+
+
+def _set_splash_skin_flag(disabled):
+    action = 'Skin.SetBool(NoSplash)' if disabled else 'Skin.Reset(NoSplash)'
+    xbmc.executebuiltin(action, True)
+
+
+def sync_splash_setting():
+    try:
+        tree = _read_splash_settings(_splash_path())
+        _set_splash_skin_flag(_splash_disabled(tree))
+    except (OSError, ET.ParseError, ValueError) as exc:
+        xbmc.log('FENtastic Plus: Cannot read splash setting: %s' % exc, xbmc.LOGWARNING)
+
+
+def splash(on_off=None):
+    temp_path = None
+    try:
+        path = _splash_path()
+        tree = _read_splash_settings(path)
         root = tree.getroot()
-        item = root.find('splash')
-        if item is None: #If splash does not exist create element
-            element = ET.Element('advancedsettings')
-            sub_element = ET.SubElement(element, 'splash')
-            sub_element.text = on_off
-            root.insert(0, sub_element)
-            _pretty_print(root)
-            tree = ET.ElementTree(root)
-            tree.write(advancedsettings_xml) #Write settings to advancedsettings.xml
-        else:
-            for splash in root.iter('splash'): #If splash element exists write setting
-                    splash.text = on_off
-                    tree = ET.ElementTree(root)
-                    tree.write(advancedsettings_xml)
-    
+        if on_off is None:
+            on_off = 'true' if _splash_disabled(tree) else 'false'
+        items = root.findall('splash')
+        if not items:
+            item = ET.Element('splash')
+            item.tail = root.text if len(root) else '\n'
+            root.insert(0, item)
+            if not root.text or not root.text.strip():
+                root.text = root.text if root.text and '\n' in root.text else '\n\t'
+            items = [item]
+        for item in items:
+            item.text = on_off
+
+        # Write atomically so an interrupted write cannot truncate the file.
+        fd, temp_path = tempfile.mkstemp(prefix='.advancedsettings-', suffix='.xml', dir=os.path.dirname(path))
+        with os.fdopen(fd, 'wb') as handle:
+            tree.write(handle, encoding='utf-8', xml_declaration=True)
+        if os.path.exists(path):
+            shutil.copymode(path, temp_path)
+        os.replace(temp_path, path)
+        temp_path = None
+        _set_splash_skin_flag(on_off == 'false')
+        dialog.notification('FENtastic Plus', 'Splash Disabled!' if on_off == 'false' else 'Splash Enabled!', addon_icon, 3000)
+    except (OSError, ET.ParseError, ValueError) as exc:
+        xbmc.log('FENtastic Plus: Cannot update splash setting: %s' % exc, xbmc.LOGERROR)
+        dialog.notification('FENtastic Plus', 'Unable to update advancedsettings.xml', addon_icon, 3000)
+    finally:
+        if temp_path is not None:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
 #Focus addon settings
 def openAddonSettings(addonId, id1=None, id2=None):
     xbmc.executebuiltin('Addon.OpenSettings(%s)' % addonId)

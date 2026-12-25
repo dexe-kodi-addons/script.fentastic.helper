@@ -202,6 +202,14 @@ submenu_xml_body = '\
 \n            <onclick>{submenu_onclick}</onclick>\
 \n        </item>'
 
+# Keep empty submenu definitions valid and their containers static.
+submenu_xml_empty = '\
+\n        <item>\
+\n            <label>Empty</label>\
+\n            <onclick>noop</onclick>\
+\n            <visible>false</visible>\
+\n        </item>'
+
 submenu_xml_end = "\
 \n    </include>\
 \n</includes>"
@@ -226,6 +234,9 @@ topbar_custom_menu_xml_body = '\
 \n\t\t\t{menu_close}\
 \n\t\t\t<onclick>{menu_onclick}</onclick>\
 \n\t\t</item>'
+
+# A static, hidden placeholder prevents empty custom-menu list includes.
+topbar_custom_menu_xml_empty = submenu_xml_empty
 
 topbar_custom_menu_xml_end = "\
 \n\t</include>\

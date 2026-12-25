@@ -1,10 +1,54 @@
 # -*- coding: utf-8 -*-
 import xbmc, xbmcgui, xbmcvfs
 import json
+import os
+import re
+import tempfile
+import uuid
 import sqlite3 as database
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 from threading import Thread
+from contextlib import closing, contextmanager
+from modules.management_dialog import select_management, SAVE, CANCEL, MOVE_OPTIONS
 from modules import xmls
+from modules.item_visibility import status_label, toggle_label, enabled_tabs, enabled_sql, widget_has_active_content
+from modules.widget_configs import MAX_WIDGET_TABS
+
+def xml_text(value):
+    """Escape raw database text, not already serialized XML."""
+    return escape(str(value or ""))
+
+
+def xml_attribute(value):
+    """Escape a raw value for use inside a double-quoted XML attribute."""
+    return escape(str(value or ""), {'"': "&quot;", "\t": "&#9;", "\n": "&#10;", "\r": "&#13;"})
+
+
+def quoted_skin_string(value):
+    """Keep a literal menu label or path inside a single Kodi builtin argument."""
+    safe = str(value or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+    return '"%s"' % safe
+
+
+def _atomic_replace_bytes(path, content):
+    path = xbmcvfs.translatePath(path)
+    fd, temporary = tempfile.mkstemp(prefix=".fentastic-", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def atomic_xml_write(path, text):
+    ET.fromstring(text)
+    _atomic_replace_bytes(path, text.encode("utf-8"))
+
 
 dialog = xbmcgui.Dialog()
 window = xbmcgui.Window(10000)
@@ -17,6 +61,90 @@ submenu_types = ("movie", "tvshow", "custom1", "custom2", "custom3", "custom4", 
 
 submenu_include_names = {item: "%sSubmenu" % item.capitalize() for item in submenu_types}
 submenu_xml_names = {item: "script-fentastic-submenu_%s" % item for item in submenu_types}
+
+
+def repair_empty_submenu_includes(xml_dir=None, strict=False):
+    """Normalize legacy empty submenu XML without rebuilding menus or changing settings."""
+    repaired = False
+    for media_type in submenu_types:
+        path = os.path.join(xml_dir or xbmcvfs.translatePath("special://skin/xml/"),
+                            submenu_xml_names[media_type] + ".xml")
+        include_name = submenu_include_names[media_type]
+        try:
+            root = ET.parse(path).getroot()
+            if root.tag != "includes" or len(root) != 1:
+                continue
+            include = root[0]
+            if (include.tag != "include" or include.attrib != {"name": include_name}
+                    or len(include) or (include.text or "").strip()):
+                continue
+            text = (xmls.submenu_xml_start.format(include_name=include_name)
+                    + xmls.submenu_xml_empty + xmls.submenu_xml_end)
+            atomic_xml_write(path, text)
+            repaired = True
+        except FileNotFoundError:
+            # Missing files are not the same as empty definitions; leave them alone.
+            continue
+        except (OSError, ET.ParseError, ValueError) as exc:
+            if strict:
+                raise
+            xbmc.log("FENtastic Plus: unable to repair empty submenu %s: %s" %
+                     (media_type, exc), xbmc.LOGWARNING)
+    return repaired
+
+
+def repair_topbar_custom_menu_include(xml_dir=None, strict=False):
+    """Repair missing button and empty item definitions without rebuilding user menus."""
+    path = os.path.join(xml_dir or xbmcvfs.translatePath("special://skin/xml/"),
+                        "script-fentastic-topbar_custom_menu.xml")
+    try:
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        root = ET.parse(path, parser=parser).getroot()
+        if root.tag != "includes":
+            return False
+        items = root.findall("./include[@name='TopBarCustomMenuItems']")
+        if len(items) != 1:
+            return False
+        buttons = root.findall("./include[@name='FENtasticTopBarCustomMenuButton']")
+        if len(buttons) > 1:
+            return False
+        changed = False
+        if not buttons:
+            button = ET.fromstring(
+                xmls.topbar_custom_menu_xml_start.format(topbar_icon="$VAR[TopBarCustomMenuIconVar]")
+                + xmls.topbar_custom_menu_xml_end
+            ).find("./include[@name='FENtasticTopBarCustomMenuButton']")
+            root.insert(list(root).index(items[0]), button)
+            changed = True
+        if not len(items[0]) and not (items[0].text or "").strip():
+            items[0].append(ET.fromstring(xmls.topbar_custom_menu_xml_empty))
+            changed = True
+        if changed:
+            from modules.widget_configs import _indent_xml
+
+            if hasattr(ET, "indent"):
+                ET.indent(root, space="    ")
+            else:
+                _indent_xml(root)
+            atomic_xml_write(path, '<?xml version="1.0" encoding="UTF-8"?>\n'
+                             + ET.tostring(root, encoding="unicode") + "\n")
+        return changed
+    except FileNotFoundError:
+        return False
+    except (OSError, ET.ParseError, ValueError) as exc:
+        if strict:
+            raise
+        xbmc.log("FENtastic: unable to repair custom top-bar menu (%s)" % type(exc).__name__,
+                 xbmc.LOGWARNING)
+        return False
+
+
+def repair_generated_menu_includes(xml_dir=None, strict=False):
+    """Check both menu types, even if the first check made a repair."""
+    submenu_changed = repair_empty_submenu_includes(xml_dir, strict)
+    topbar_changed = repair_topbar_custom_menu_include(xml_dir, strict)
+    return submenu_changed or topbar_changed
+
 
 settings_path = xbmcvfs.translatePath("special://profile/addon_data/script.fentastic.helper/")
 database_path = xbmcvfs.translatePath("special://profile/addon_data/script.fentastic.helper/cpath_cache.db")
@@ -96,6 +224,49 @@ widget_types = (
     ("BigLandscapeInfo", "WidgetListBigEpisodes"),
     ("Category", "WidgetListCategory"),
 )
+# Keep the tab sources in their existing JSON list; only cpath_type changes.
+tabbed_widget_types = tuple(
+    (label, kind.replace("WidgetList", "WidgetListTabbed", 1))
+    for label, kind in widget_types
+)
+tabbed_widget_layouts = dict(
+    (tabbed_kind, base_kind)
+    for (_, tabbed_kind), (_, base_kind) in zip(tabbed_widget_types, widget_types)
+)
+
+
+def tabbed_widget_label(title, tabs, kind):
+    display = dict((kind, label) for label, kind in tabbed_widget_types)[kind]
+    tab_label = "Tabs (%s)" % len(tabs) if isinstance(tabs, list) else "Tabs"
+    return "%s | %s | %s" % (title, tab_label, display)
+
+
+def widget_config_label(widget):
+    # Calculate the tab count from the actual saved sources so widgets
+    # created or edited while the tab count was hidden also display it.
+    kind = widget.get("cpath_type")
+    if kind in tabbed_widget_layouts:
+        try:
+            tabs = json.loads(widget.get("cpath_path", ""))
+        except (TypeError, ValueError):
+            tabs = None
+        return tabbed_widget_label(widget.get("cpath_header", ""), tabs, kind)
+    return widget.get("cpath_label", "")
+
+
+def widget_management_label(widget):
+    label = widget_config_label(widget)
+    if widget.get("disabled"):
+        return status_label(label, True)
+    if widget.get("cpath_type") in tabbed_widget_layouts:
+        try:
+            if not enabled_tabs(json.loads(widget["cpath_path"])):
+                return label + " [No enabled tabs]"
+        except (KeyError, ValueError, TypeError):
+            pass
+    return label
+
+
 default_path = "fentastic://root"
 
 FENTASTIC_HELPER_ACTIONS = (
@@ -154,8 +325,8 @@ FENTASTIC_DIALOGS = (
     ("Advanced Settings", 1135),
     ("Skin/GUI Defaults", 1157),
     ("Search", 1107),
-    ("Choose Look & Feel", 1152),
-    ("Choose Colour Preset", 1154),
+    ("Choose Look & Feel Style", 1152),
+    ("Choose Color", 1154),
 )
 
 
@@ -163,7 +334,16 @@ def choose_fentastic_dialog():
 	list_items = []
 
 	for label, window_id in FENTASTIC_DIALOGS:
-		listitem = Listitem(label, "Open the %s dialog" % label, offscreen=True)
+		# The style and color shortcuts use the same skin strings as the dialogs.
+		# Existing saved shortcuts retain their user-defined label and window path.
+		style_string_id = {1152: 31694, 1154: 31729}.get(window_id)
+		if style_string_id:
+			try:
+				import xbmcaddon
+				label = xbmcaddon.Addon("skin.fentastic").getLocalizedString(style_string_id) or label
+			except Exception:
+				pass
+		listitem = Listitem(label, "" if style_string_id else "Open the %s dialog" % label, offscreen=True)
 		listitem.setArt({"icon": "DefaultAddonProgram.png"})
 		listitem.setProperty(
 			"item",
@@ -356,7 +536,7 @@ def get_widget_addon_visible_condition(path):
 def add_widget_addon_visible_condition(body, visible_condition):
 	if not visible_condition:
 		return body
-	return body.replace('<include content="', '<include condition="%s" content="' % visible_condition, 1)
+	return body.replace('<include content="', '<include condition="%s" content="' % xml_attribute(visible_condition), 1)
 
 # -------------------------------------------------
 # DIRECTORY HELPER
@@ -472,7 +652,6 @@ def get_jsonrpc(request):
 class CPaths:
 
     def __init__(self, cpath_setting):
-        self.connect_database()
         self.cpath_setting = cpath_setting
         self.cpath_lookup = "'%s'" % (self.cpath_setting + "%")
         self.media_type, self.path_type = self.cpath_setting.split(".", 1)
@@ -483,17 +662,129 @@ class CPaths:
         else:
             self.main_include = main_include_dict[self.media_type][self.path_type]
         self.refresh_cpaths, self.last_cpath = False, None
+        self.connect_database()
 
     def connect_database(self):
         if not xbmcvfs.exists(settings_path):
             xbmcvfs.mkdir(settings_path)
         self.dbcon = database.connect(database_path, timeout=20)
-        self.dbcon.execute("CREATE TABLE IF NOT EXISTS custom_paths (cpath_setting text unique, cpath_path text, cpath_header text, cpath_type text, cpath_label text)")
-        self.dbcur = self.dbcon.cursor()
+        try:
+            self.dbcon.execute("CREATE TABLE IF NOT EXISTS custom_paths (cpath_setting text unique, cpath_path text, cpath_header text, cpath_type text, cpath_label text, cpath_disabled integer NOT NULL DEFAULT 0)")
+            # Serialize migration so simultaneous helper invocations cannot race.
+            with self.dbcon:
+                self.dbcon.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in self.dbcon.execute("PRAGMA table_info(custom_paths)")}
+                if "cpath_disabled" not in columns:
+                    self.dbcon.execute("ALTER TABLE custom_paths ADD COLUMN cpath_disabled integer NOT NULL DEFAULT 0")
+            self.dbcur = self.dbcon.cursor()
+        except Exception:
+            self.dbcon.close()
+            raise
+
+    def close(self):
+        self.dbcon.close()
+
+    def _scope_rows(self, connection):
+        return connection.execute(
+            "SELECT * FROM custom_paths WHERE cpath_setting = ? OR cpath_setting LIKE ? ORDER BY cpath_setting",
+            (self.cpath_setting, self.cpath_setting + ".%"),
+        ).fetchall()
+
+    @contextmanager
+    def management_draft(self):
+        """Isolate edits; validate XML before committing the matching database rows."""
+        real_connection, real_cursor = self.dbcon, self.dbcur
+        original = self._scope_rows(real_connection)
+        original_refresh = self.refresh_cpaths
+        draft = database.connect(":memory:")
+        state = {"save": False, "committed": False}
+        try:
+            real_connection.backup(draft)
+            self.dbcon, self.dbcur = draft, draft.cursor()
+            self.refresh_cpaths = False
+            yield state
+            if state["save"]:
+                updated = self._scope_rows(draft)
+                if updated != original:
+                    published = False
+                    previous_xml = None
+                    target = None
+                    try:
+                        # Build and parse from the draft before touching live state.
+                        self.refresh_cpaths = True
+                        maker = {
+                            "widget": self.make_widget_xml,
+                            "main_menu": self.make_main_menu_xml,
+                            "submenu": self.make_submenu_xml,
+                            "custom_menu": self.make_topbar_custom_menu_xml,
+                        }[self.path_type]
+                        xml_path, text = maker(self.fetch_current_cpaths(), reload_skin=False, prepare_only=True)
+                        ET.fromstring(text)
+                        target = xbmcvfs.translatePath(xml_path)
+                        # No lock was held while the user edited. Serialize only
+                        # publication and detect another edit to this same section.
+                        with real_connection:
+                            real_connection.execute("BEGIN IMMEDIATE")
+                            conflict = self._scope_rows(real_connection) != original
+                            if not conflict:
+                                try:
+                                    with open(target, "rb") as f:
+                                        previous_xml = f.read()
+                                except FileNotFoundError:
+                                    pass
+                                real_connection.execute(
+                                    "DELETE FROM custom_paths WHERE cpath_setting = ? OR cpath_setting LIKE ?",
+                                    (self.cpath_setting, self.cpath_setting + ".%"),
+                                )
+                                real_connection.executemany("INSERT INTO custom_paths VALUES (?, ?, ?, ?, ?, ?)", updated)
+                                # A failed XML write rolls back the SQLite transaction.
+                                atomic_xml_write(target, text)
+                                published = True
+                        if conflict:
+                            dialog.ok("FENtastic", "This configuration changed while you were editing. No changes were saved.")
+                        else:
+                            state["committed"] = True
+                    except Exception as exc:
+                        # If SQLite failed to commit after XML publication,
+                        # restore the exact previous file (even if it was invalid).
+                        rollback_failed = False
+                        if published:
+                            try:
+                                if previous_xml is None:
+                                    os.remove(target)
+                                else:
+                                    _atomic_replace_bytes(target, previous_xml)
+                            except OSError as rollback_exc:
+                                rollback_failed = True
+                                xbmc.log("FENtastic: unable to restore previous configuration XML: %s" % rollback_exc, xbmc.LOGERROR)
+                        xbmc.log("FENtastic: unable to save management changes: %s" % exc, xbmc.LOGERROR)
+                        if rollback_failed:
+                            dialog.ok("FENtastic", "Unable to save configuration or restore the previous XML. Rebuild your menus and widgets.")
+                        else:
+                            dialog.ok("FENtastic", "Unable to save configuration. No changes were saved.")
+        finally:
+            self.dbcon, self.dbcur = real_connection, real_cursor
+            self.refresh_cpaths = original_refresh or state["committed"]
+            draft.close()
+
+    def finish_management_update(self):
+        """Publish GUI state and reload only after both writes have succeeded."""
+        if self.path_type == "widget":
+            invalidate_stacked_widgets()
+            if xbmc.getCondVisibility("Skin.HasSetting(ConfluenceLookFeel)"):
+                window.setProperty("fentastic.confluence.refresh", "true")
+        elif self.path_type == "main_menu":
+            self.update_skin_strings()
+        elif self.path_type == "submenu":
+            self.update_submenu_visibility(self.fetch_current_cpaths())
+        Thread(target=self.reload_skin).start()
 
     def add_cpath_to_database(self, cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label):
         self.refresh_cpaths = True
-        self.dbcur.execute("INSERT OR REPLACE INTO custom_paths VALUES (?, ?, ?, ?, ?)", (cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label))
+        self.dbcur.execute(
+            "INSERT OR REPLACE INTO custom_paths VALUES (?, ?, ?, ?, ?, "
+            "COALESCE((SELECT cpath_disabled FROM custom_paths WHERE cpath_setting = ?), 0))",
+            (cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label, cpath_setting))
         self.dbcon.commit()
 
     def update_cpath_in_database(self, cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label):
@@ -503,6 +794,11 @@ class CPaths:
             (cpath_path, cpath_header, cpath_type, cpath_label, cpath_setting),
         )
         self.dbcon.commit()
+
+    def toggle_cpath_disabled(self, cpath_setting):
+        self.dbcur.execute("UPDATE custom_paths SET cpath_disabled = CASE WHEN cpath_disabled = 0 THEN 1 ELSE 0 END WHERE cpath_setting = ?", (cpath_setting,))
+        self.dbcon.commit()
+        self.refresh_cpaths = True
 
     def remove_cpath_from_database(self, cpath_setting):
         self.refresh_cpaths = True
@@ -529,6 +825,7 @@ class CPaths:
                 "cpath_header": item[2],
                 "cpath_type": item[3],
                 "cpath_label": item[4],
+                "disabled": bool(item[5]),
             }
 
         return current_dict
@@ -544,6 +841,7 @@ class CPaths:
             "cpath_header": result[2],
             "cpath_type": result[3],
             "cpath_label": result[4],
+            "disabled": bool(result[5]),
         }
 
 
@@ -584,11 +882,11 @@ class CPaths:
             item_description = "Use favourite" if is_action else "Browse path..."
 
             listitem = Listitem(item_label, item_description, offscreen=True)
-            listitem.setArt({"icon": i["thumbnail"]})
+            listitem.setArt({"icon": i.get("thumbnail") or "DefaultFolder.png"})
             listitem.setProperty("item", json.dumps({
                 "label": i["label"],
                 "file": i["file"],
-                "thumbnail": i["thumbnail"],
+                "thumbnail": i.get("thumbnail") or "",
                 "filetype": i.get("filetype", "directory"),
             }))
             list_items.append(listitem)
@@ -686,12 +984,11 @@ class CPaths:
     # -------------------------------------------------
     # GENERATE XMLs
     # -------------------------------------------------
-    def make_main_menu_xml(self, active_cpaths, reload_skin=True):
+    def make_main_menu_xml(self, active_cpaths, reload_skin=True, prepare_only=False):
         if not self.refresh_cpaths:
             return
         if not active_cpaths:
-            self.make_default_xml()
-            return
+            return self.make_default_xml(reload_skin=reload_skin, prepare_only=prepare_only)
         media_types = {
             "movie": (movies_main_menu_xml, xmls.main_menu_movies_xml, "movie.main_menu",),
             "tvshow": (tvshows_main_menu_xml, xmls.main_menu_tvshows_xml, "tvshow.main_menu",),
@@ -705,9 +1002,6 @@ class CPaths:
         media_values = media_types.get(self.media_type)
         if not media_values:
             return
-        if home_menu_disabled(self.media_type):
-            self.make_default_xml(reload_skin=reload_skin)
-            return
         menu_xml_file, main_menu_xml, key = media_values
         xml_file = "special://skin/xml/%s.xml" % (menu_xml_file)
         main_menu_icon = get_main_menu_icon(self.media_type)
@@ -717,7 +1011,10 @@ class CPaths:
 
         main_menu_onclick = get_activate_window(main_menu_path)
 
-        final_format = main_menu_xml.format(main_menu_path=main_menu_path, main_menu_onclick=main_menu_onclick, cpath_header=cpath_entry.get("cpath_header", ""), main_menu_icon=main_menu_icon,)
+        final_format = main_menu_xml.format(
+            main_menu_onclick=xml_text(main_menu_onclick),
+            cpath_header=xml_text(cpath_entry.get("cpath_header", "")),
+            main_menu_icon=xml_text(main_menu_icon))
 
         visible_settings = {
                 "movie": "HomeMenuNoMoviesButton",
@@ -735,17 +1032,23 @@ class CPaths:
         if visible_setting:
                 final_format = final_format.replace("<visible>Skin.HasSetting(%s)</visible>" % visible_setting, "<visible>!Skin.HasSetting(%s)</visible>" % visible_setting)
 
-        if "&amp;" not in final_format:
-            final_format = final_format.replace("&", "&amp;")
-        self.write_xml(xml_file, final_format, reload_skin=reload_skin)
+        if prepare_only:
+            return xml_file, final_format
+        self.write_xml(xml_file, final_format, reload_skin=False)
         self.update_skin_strings()
+        if reload_skin:
+            Thread(target=self.reload_skin).start()
 
-    def make_widget_xml(self, active_cpaths, reload_skin=True):
+    def make_widget_xml(self, active_cpaths, reload_skin=True, prepare_only=False):
         if not self.refresh_cpaths:
             return
+        active_cpaths = {key: item for key, item in active_cpaths.items()
+                         if not item.get("disabled")}
+        # A tabbed widget with no enabled tabs has no content to render.
+        active_cpaths = {key: item for key, item in active_cpaths.items()
+                         if widget_has_active_content(item["cpath_type"], item["cpath_path"])}
         if not active_cpaths:
-            self.make_default_xml()
-            return
+            return self.make_default_xml(reload_skin=reload_skin, prepare_only=prepare_only)
         media_type_to_xml = {
             "movie": movies_widgets_xml,
             "tvshow": tvshows_widgets_xml,
@@ -769,41 +1072,171 @@ class CPaths:
             "custom6": 28010,
         }
         list_id = media_type_id.get(self.media_type)
-        if home_menu_disabled(self.media_type):
-            self.make_default_xml(reload_skin=reload_skin)
-            return
         final_format = xmls.media_xml_start.format(main_include=self.main_include)
         favourites_added = False
-        duplicate_favourites = []
         for k, v in active_cpaths.items():
+            if v["cpath_type"] in tabbed_widget_layouts:
+                final_format += self.tabbed_widget_xml(v, list_id + k)
+                continue
             original_path = v["cpath_path"]
             if is_favourites_path(original_path):
                 if favourites_added:
-                    duplicate_favourites.append(v["cpath_setting"])
                     continue
                 favourites_added = True
             cpath_list_id = list_id + k
             cpath_path, cpath_header, cpath_type, cpath_label = (get_widget_content_path(original_path), v["cpath_header"], v["cpath_type"], v["cpath_label"],)
-            body = (xmls.stacked_media_xml_body if "Stacked" in cpath_label else xmls.media_xml_body)
-            body = body.format(cpath_type=cpath_type, cpath_path=cpath_path, cpath_header=cpath_header, cpath_list_id=cpath_list_id,)
+            body = (xmls.stacked_media_xml_body if "Stacked" in cpath_type else xmls.media_xml_body)
+            body = body.format(cpath_type=xml_attribute(cpath_type), cpath_path=xml_attribute(cpath_path),
+                               cpath_header=xml_attribute(cpath_header), cpath_list_id=cpath_list_id)
             body = add_widget_addon_visible_condition(body, get_widget_addon_visible_condition(cpath_path))
-            if "&amp;" not in body:
-                final_format += body.replace("&", "&amp;")
+            final_format += body
         final_format += xmls.media_xml_end
-        for cpath_setting in duplicate_favourites:
-            self.remove_cpath_from_database(cpath_setting)
-        self.write_xml(xml_file, final_format, reload_skin=reload_skin)
+        from modules.widget_configs import normalize_widget_xml
+
+        section = {"movie": "movies", "tvshow": "tvshows"}.get(self.media_type, self.media_type)
+        final_format = normalize_widget_xml(final_format, section, pretty=True)
+        if prepare_only:
+            return xml_file, final_format
+        self.write_xml(xml_file, final_format, reload_skin=False)
+        if xbmc.getCondVisibility("Skin.HasSetting(ConfluenceLookFeel)"):
+            window.setProperty("fentastic.confluence.refresh", "true")
+        if reload_skin:
+            Thread(target=self.reload_skin).start()
+
+    def tabbed_widget_xml(self, widget, list_id):
+        # One static tab selector and one dynamic content container.
+        tabs = enabled_tabs(json.loads(widget["cpath_path"]))
+        tab_id = str(list_id) + "77"
+        # The static selector is generated separately so no inactive source is loaded.
+        selector = ET.Element("control", {"type": "list", "id": tab_id})
+        for tag, value in (("left", "75"), ("top", "80"), ("width", "1350"),
+                           ("height", "90"), ("orientation", "horizontal"),
+                           ("onleft", tab_id), ("onright", tab_id),
+                           ("ondown", str(list_id))):
+            ET.SubElement(selector, tag).text = value
+        ET.SubElement(selector, "onback", {"condition": "Skin.HasSetting(CinemaLookFeel)"}).text = "SetFocus(1700)"
+        ET.SubElement(selector, "onback", {"condition": "!Skin.HasSetting(CinemaLookFeel)"}).text = "SetFocus(9000)"
+        for layout in ("itemlayout", "focusedlayout"):
+            node = ET.SubElement(selector, layout, {"width": "270", "height": "90"})
+            include = ET.SubElement(node, "include", {"content": "WidgetTabLabel"})
+            active = "true" if layout == "focusedlayout" else "String.IsEqual(ListItem.Property(tab_index),Container(%s).ListItem.Property(tab_index))" % tab_id
+            ET.SubElement(include, "param", {"name": "active", "value": active})
+            if layout == "focusedlayout":
+                ET.SubElement(include, "param", {"name": "focused", "value": "true"})
+        content = ET.SubElement(selector, "content")
+        for index, tab in enumerate(tabs):
+            item = ET.SubElement(content, "item")
+            ET.SubElement(item, "property", {"name": "tab_index"}).text = str(index + 1)
+            ET.SubElement(item, "label").text = tab["label"]
+            ET.SubElement(item, "property", {"name": "path"}).text = get_widget_content_path(tab["path"])
+            ET.SubElement(item, "onclick").text = "SetFocus(%s)" % list_id
+            condition = get_widget_addon_visible_condition(tab["path"])
+            if condition:
+                ET.SubElement(item, "visible").text = condition
+        kind = widget["cpath_type"]
+        layout = tabbed_widget_layouts[kind]
+        poster = ET.Element("include", {"content": "WidgetListTabbedPoster" if layout == "WidgetListPoster" else layout})
+        if layout != "WidgetListPoster":
+            ET.SubElement(poster, "param", {"name": "tabbed", "value": "true"})
+        # LandscapeInfo and categories have less space above the artwork
+        # than Poster; increase their top offset for the taller tab label.
+        tabbed_top = {"WidgetListEpisodes": "116", "WidgetListBigEpisodes": "121", "WidgetListCategory": "125"}.get(layout)
+        if tabbed_top:
+            ET.SubElement(poster, "param", {"name": "list_top", "value": tabbed_top})
+        for name, value in (("content_path", "$INFO[Container(%s).ListItem.Property(path)]" % tab_id),
+                            ("widget_target", "videos"), ("list_id", str(list_id)), ("tab_id", tab_id)):
+            ET.SubElement(poster, "param", {"name": name, "value": value})
+        for node in (selector, poster):
+            if hasattr(ET, "indent"):
+                ET.indent(node, space="    ", level=2)
+        return "\n        " + ET.tostring(selector, encoding="unicode") + "\n        " + ET.tostring(poster, encoding="unicode")
+
+    def choose_tabbed_display_type(self, tabs, current=None):
+        # Same supported display types as standard widgets. Favourites have
+        # the same Poster/BigPoster restriction as the standard picker.
+        options = tabbed_widget_types[:2] if any(is_favourites_path(t["path"]) for t in tabs) else tabbed_widget_types
+        selected = next((index for index, (_, kind) in enumerate(options) if kind == current), 0)
+        choice = dialog.select("Choose widget display type", [label for label, _ in options], preselect=selected)
+        return options[choice][1] if 0 <= choice < len(options) else None
+
+    def change_tabbed_display_type(self, setting, existing):
+        tabs = json.loads(existing["cpath_path"])
+        kind = self.choose_tabbed_display_type(tabs, existing["cpath_type"])
+        if kind and kind != existing["cpath_type"]:
+            title = existing["cpath_header"]
+            self.update_cpath_in_database(setting, existing["cpath_path"], title,
+                                          kind, tabbed_widget_label(title, tabs, kind))
+
+    def edit_tabbed_widget(self, setting, existing=None):
+        tabs = json.loads(existing["cpath_path"]) if existing else []
+        original_tabs = json.dumps(tabs, ensure_ascii=False)
+        kind = existing["cpath_type"] if existing else None
+        title = existing["cpath_header"] if existing else dialog.input("Set widget label", defaultt="Tabbed widget")
+        if not title:
+            return
+        while True:
+            choices = ["Tab %s : %s" % (i + 1, status_label(t["label"], t.get("disabled"))) for i, t in enumerate(tabs)]
+            if len(tabs) < MAX_WIDGET_TABS:
+                choices.append("Add tab")
+            choice = select_management("Manage widget tabs", choices)
+            if choice == CANCEL:
+                return
+            if choice == SAVE:
+                if len(tabs) < 2:
+                    dialog.ok("Widget tabs", "At least two tabs are required.")
+                    continue
+                # Ask for the display type when creating tabs, or if a new
+                # Favourites source requires one of its supported layouts.
+                if kind is None or (any(is_favourites_path(t["path"]) for t in tabs)
+                                    and kind not in dict(tabbed_widget_types[:2]).values()):
+                    selected = self.choose_tabbed_display_type(tabs, kind)
+                    if not selected:
+                        continue
+                    kind = selected
+                serialized = json.dumps(tabs, ensure_ascii=False)
+                if not existing or serialized != original_tabs or kind != existing["cpath_type"]:
+                    self.add_cpath_to_database(setting, serialized, title, kind,
+                                               tabbed_widget_label(title, tabs, kind))
+                return
+            if choice == len(tabs):
+                if len(tabs) >= MAX_WIDGET_TABS:
+                    continue
+                result = self.path_browser()
+                if result and result.get("file"):
+                    label = self.widget_header(result.get("label", ""))
+                    if label:
+                        tabs.append({"label": label, "path": result["file"]})
+                continue
+            action = dialog.select("Tab options", list(MOVE_OPTIONS) + ["Rename", "Rebuild", toggle_label(tabs[choice].get("disabled")), "Remove"])
+            if action in (0, 1):
+                other = (choice + (-1 if action == 0 else 1)) % len(tabs)
+                tabs[choice], tabs[other] = tabs[other], tabs[choice]
+            elif action in (2, 3):
+                target = 0 if action == 2 else len(tabs) - 1
+                if choice != target:
+                    tabs.insert(target, tabs.pop(choice))
+            elif action == 4:
+                label = self.widget_header(tabs[choice]["label"])
+                if label:
+                    tabs[choice]["label"] = label
+            elif action == 5:
+                result = self.path_browser()
+                if result and result.get("file"):
+                    tabs[choice]["path"] = result["file"]
+            elif action == 6:
+                tabs[choice]["disabled"] = not tabs[choice].get("disabled", False)
+            elif action == 7:
+                tabs.pop(choice)
 
     def write_xml(self, xml_file, final_format, reload_skin=True):
-        with xbmcvfs.File(xml_file, "w") as f:
-            f.write(final_format)
+        atomic_xml_write(xml_file, final_format)
         if reload_skin:
             Thread(target=self.reload_skin).start()
 
     # -------------------------------------------------
     # MENU, WIDGET, AND SUBMENU MANAGEMENT
     # -------------------------------------------------
-    def handle_path_browser_results(self, cpath_setting, context):
+    def handle_path_browser_results(self, cpath_setting, context, stacked=False):
         result = self.path_browser(allow_no_path=(context == "main_menu"), allow_actions=(context in ("main_menu", "submenu")))
         if not result:
             return None
@@ -815,100 +1248,153 @@ class CPaths:
             cpath_header = self.widget_header(default_header)
             if not cpath_header:
                 return None
-            self.create_and_update_widget(cpath_setting, cpath_path, cpath_header)
+            return self.create_and_update_widget(cpath_setting, cpath_path, cpath_header, stacked=stacked)
         else:
             cpath_header = self.main_menu_header(default_header)
             if not cpath_header:
                 return None
             self.add_cpath_to_database(cpath_setting, cpath_path, cpath_header, "", "")
-            self.update_skin_strings()
-        return True
-
-    def manage_action_and_check(self, cpath_setting, context):
-        action_choice = self.manage_action(cpath_setting, context)
-        if action_choice == "clear_path":
-            self.make_default_xml()
-            dialog.ok("FENtastic", "Path cleared")
-            return None
-        if action_choice is None:
-            return None
         return True
 
     def manage_main_menu_path(self):
-        active_cpaths = self.fetch_current_cpaths()
-        if active_cpaths and not self.manage_action_and_check(self.cpath_setting, "main_menu"):
-            return
-        if not self.handle_path_browser_results(self.cpath_setting, "main_menu"):
-            return self.make_main_menu_xml(active_cpaths)
-        self.make_main_menu_xml(self.fetch_current_cpaths())
+        with self.management_draft() as edit:
+            while True:
+                if self.fetch_one_cpath(self.cpath_setting):
+                    choice = self.manage_action(self.cpath_setting, "main_menu", confirm=True)
+                else:
+                    choice = select_management("Main menu options", ["Set main menu path"])
+                    if choice == 0:
+                        self.handle_path_browser_results(self.cpath_setting, "main_menu")
+                if choice in (SAVE, CANCEL):
+                    edit["save"] = choice == SAVE
+                    break
+        if edit["committed"]:
+            self.finish_management_update()
 
     def manage_widgets(self):
-        active_cpaths = self.fetch_current_cpaths()
-        widget_choices = ["Widget %s : %s" % (count, active_cpaths.get(count, {}).get("cpath_label", "")) for count in range(1, 11)]
-        choice = dialog.select("Choose widget", widget_choices)
-        if choice == -1:
-            return self.make_widget_xml(active_cpaths)
-        active_cpath_check = choice + 1
-        if active_cpath_check in active_cpaths:
-            cpath_setting = active_cpaths[active_cpath_check]["cpath_setting"]
-            if not self.manage_action_and_check(cpath_setting, "widget"):
-                return self.manage_widgets()
-        else:
-            cpath_setting = "%s.%s" % (self.cpath_setting, active_cpath_check)
-        if not self.handle_path_browser_results(cpath_setting, "widget"):
-            return self.manage_widgets()
-        return self.manage_widgets()
+        with self.management_draft() as edit:
+            edit["save"] = self._edit_widgets()
+        if edit["committed"]:
+            self.finish_management_update()
 
-    def make_submenu_xml(self, active_cpaths, reload_skin=True):
+    def _edit_widgets(self):
+        while True:
+            active_cpaths = self.fetch_current_cpaths()
+            widget_choices = ["Widget %s : %s" % (count, widget_management_label(active_cpaths.get(count, {}))) for count in range(1, 11)]
+            choice = select_management(_management_heading(31765, "Manage widgets"), widget_choices)
+            if choice in (SAVE, CANCEL):
+                return choice == SAVE
+            slot = choice + 1
+            existing = active_cpaths.get(slot)
+            setting = "%s.%s" % (self.cpath_setting, slot)
+            if existing:
+                if existing["cpath_type"] in tabbed_widget_layouts:
+                    action = dialog.select("Widget options", list(MOVE_OPTIONS) + ["Manage tabs", "Display type", "Rename", "Rebuild", toggle_label(existing.get("disabled")), "Remove"])
+                    if action in (0, 1):
+                        other = ((slot - 1 + (-1 if action == 0 else 1)) % max_widgets) + 1
+                        self.swap_widgets(setting.split("."), slot, other)
+                    elif action in (2, 3):
+                        self.move_item_to_edge(setting, to_top=action == 2)
+                    elif action == 4:
+                        self.edit_tabbed_widget(setting, existing)
+                    elif action == 5:
+                        self.change_tabbed_display_type(setting, existing)
+                    elif action == 6:
+                        title = self.widget_header(existing["cpath_header"])
+                        if title and title.strip() and title != existing["cpath_header"]:
+                            # Change only the heading; preserve the saved tab JSON and layout.
+                            label = widget_config_label(dict(existing, cpath_header=title))
+                            self.update_cpath_in_database(setting, existing["cpath_path"], title,
+                                                          existing["cpath_type"], label)
+                    elif action == 7:
+                        # The existing widget remains in the draft until its replacement is complete.
+                        self.choose_widget_kind(setting, existing["cpath_type"])
+                    elif action == 8:
+                        self.toggle_cpath_disabled(setting)
+                    elif action == 9 and dialog.yesno("Widget tabs", "Remove this widget?"):
+                        self.remove_cpath_from_database(setting)
+                else:
+                    self.manage_action(setting, "widget")
+                continue
+            self.choose_widget_kind(setting)
+
+    def choose_widget_kind(self, setting, current_type=None):
+        """Choose the widget family before selecting its source and layout."""
+        if current_type in tabbed_widget_layouts:
+            preselect = 1
+        else:
+            preselect = 2 if (current_type or "").endswith("Stacked") else 0
+        kind = dialog.select("Choose widget type", ["Standard widget", "Tabbed widget", "Stacked widget"],
+                             preselect=preselect)
+        if kind == 0:
+            self.handle_path_browser_results(setting, "widget")
+        elif kind == 1:
+            self.edit_tabbed_widget(setting)
+        elif kind == 2:
+            self.handle_path_browser_results(setting, "widget", stacked=True)
+
+    def make_submenu_xml(self, active_cpaths, reload_skin=True, prepare_only=False):
         if not self.refresh_cpaths:
             return
+        active_cpaths = {key: item for key, item in active_cpaths.items() if not item.get("disabled")}
         xml_name = submenu_xml_names.get(self.media_type)
         include_name = submenu_include_names.get(self.media_type)
         if not xml_name or not include_name:
             return
         xml_file = "special://skin/xml/%s.xml" % xml_name
         final_format = xmls.submenu_xml_start.format(include_name=include_name)
+        if not active_cpaths:
+            final_format += xmls.submenu_xml_empty
         for key in sorted(active_cpaths):
             item = active_cpaths[key]
             submenu_path = item.get("cpath_path", "")
             submenu_label = item.get("cpath_header", "")
-            body = xmls.submenu_xml_body.format(submenu_label=submenu_label, submenu_onclick=get_activate_window(submenu_path),)
-            if "&amp;" not in body:
-                body = body.replace("&", "&amp;")
+            body = xmls.submenu_xml_body.format(submenu_label=xml_text(submenu_label),
+                                                submenu_onclick=xml_text(get_activate_window(submenu_path)))
             final_format += body
         final_format += xmls.submenu_xml_end
+        if prepare_only:
+            return xml_file, final_format
+        self.write_xml(xml_file, final_format, reload_skin=False)
+        self.update_submenu_visibility(active_cpaths)
+        if reload_skin:
+            Thread(target=self.reload_skin).start()
+
+    def update_submenu_visibility(self, active_cpaths):
         submenu_setting = "FENtastic.Submenu.%s" % self.media_type
-        if active_cpaths:
-            xbmc.executebuiltin("Skin.SetBool(%s)" % submenu_setting)
-        else:
-            xbmc.executebuiltin("Skin.Reset(%s)" % submenu_setting)
-        self.write_xml(xml_file, final_format, reload_skin=reload_skin)
+        enabled = any(not item.get("disabled") for item in active_cpaths.values())
+        xbmc.executebuiltin(("Skin.SetBool(%s)" if enabled else "Skin.Reset(%s)") % submenu_setting)
 
     def manage_submenu(self):
-        active_cpaths = self.fetch_current_cpaths()
-        submenu_choices = ["Submenu %s : %s" % (count, active_cpaths.get(count, {}).get("cpath_header", "")) for count in range(1, max_submenu_items + 1)]
-        choice = dialog.select("Choose submenu item", submenu_choices)
-        if choice == -1:
-            return self.make_submenu_xml(active_cpaths)
+        with self.management_draft() as edit:
+            edit["save"] = self._edit_submenu()
+        if edit["committed"]:
+            self.finish_management_update()
 
-        position = choice + 1
-        cpath_setting = "%s.%s" % (self.cpath_setting, position)
-        if position in active_cpaths:
-            self.manage_action(cpath_setting, "submenu")
-        else:
-            result = self.path_browser(allow_actions=True, allow_dialogs=True)
-            if result:
-                label = dialog.input("Set submenu label", defaultt=result.get("label", ""))
-                if label:
-                    self.add_cpath_to_database(cpath_setting, result.get("file", ""), label, "", "")
+    def _edit_submenu(self):
+        while True:
+            active_cpaths = self.fetch_current_cpaths()
+            submenu_choices = ["Submenu %s : %s" % (count, status_label(active_cpaths.get(count, {}).get("cpath_header", ""), active_cpaths.get(count, {}).get("disabled"))) for count in range(1, max_submenu_items + 1)]
+            choice = select_management(_management_heading(31766, "Manage submenus"), submenu_choices)
+            if choice in (SAVE, CANCEL):
+                return choice == SAVE
 
-        self.make_submenu_xml(self.fetch_current_cpaths())
-        return self.manage_submenu()
+            position = choice + 1
+            cpath_setting = "%s.%s" % (self.cpath_setting, position)
+            if position in active_cpaths:
+                self.manage_action(cpath_setting, "submenu")
+            else:
+                result = self.path_browser(allow_actions=True, allow_dialogs=True)
+                if result:
+                    label = dialog.input("Set submenu label", defaultt=result.get("label", ""))
+                    if label:
+                        self.add_cpath_to_database(cpath_setting, result.get("file", ""), label, "", "")
 
-    def make_topbar_custom_menu_xml(self, active_cpaths, reload_skin=True, topbar_icon=None):
+    def make_topbar_custom_menu_xml(self, active_cpaths, reload_skin=True, topbar_icon=None, prepare_only=False):
+        active_cpaths = {key: item for key, item in active_cpaths.items() if not item.get("disabled")}
         xml_file = "special://skin/xml/script-fentastic-topbar_custom_menu.xml"
         topbar_icon = topbar_icon or xbmc.getInfoLabel("Skin.String(TopBarCustomMenuIcon)") or "icons/system.png"
-        topbar_icon = topbar_icon.replace("&", "&amp;")
+        topbar_icon = xml_attribute(topbar_icon)
         final_format = xmls.topbar_custom_menu_xml_start.format(topbar_icon=topbar_icon)
         dialog_helper_modes = {
             "open_search_dialog": 1107,
@@ -928,6 +1414,8 @@ class CPaths:
             "manage_quick_presets": 1128,
         }
 
+        if not active_cpaths:
+            final_format += xmls.topbar_custom_menu_xml_empty
         for key in sorted(active_cpaths):
             item = active_cpaths[key]
             menu_path = item.get("cpath_path", "")
@@ -946,12 +1434,13 @@ class CPaths:
                     "\t\t\t<onclick>Dialog.Close(1170)</onclick>"
                 ) % dialog_id
 
-            body = xmls.topbar_custom_menu_xml_body.format(menu_label=menu_label, menu_close=menu_close, menu_onclick=get_activate_window(menu_path))
-            if "&amp;" not in body:
-                body = body.replace("&", "&amp;")
+            body = xmls.topbar_custom_menu_xml_body.format(menu_label=xml_text(menu_label), menu_close=menu_close,
+                                                          menu_onclick=xml_text(get_activate_window(menu_path)))
             final_format += body
 
         final_format += xmls.topbar_custom_menu_xml_end
+        if prepare_only:
+            return xml_file, final_format
         self.write_xml(xml_file, final_format, reload_skin=reload_skin)
 
     def set_topbar_custom_menu_heading(self):
@@ -959,60 +1448,65 @@ class CPaths:
         heading = dialog.input("Set custom dialog heading", defaultt=current_heading).strip()
         if not heading:
             return
-        xbmc.executebuiltin("Skin.SetString(TopBarCustomMenuLabel,%s)" % heading)
+        xbmc.executebuiltin("Skin.SetString(TopBarCustomMenuLabel,%s)" % quoted_skin_string(heading))
 
     def manage_topbar_custom_menu_icon(self):
         default_icon = "icons/system.png"
-
-        choices = [
-            "Set / change icon",
-            "Restore default icon",
-        ]
-        choice = dialog.select("Custom menu icon", choices)
-        if choice == -1:
-            return
-
-        if choice == 0:
-            last_folder = xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)")
-            if not last_folder or not xbmcvfs.exists(last_folder):
-                last_folder = "special://skin/extras/topbar/"
-
-            icon = dialog.browse(2, "Select custom menu icon", "pictures", ".png|.jpg|.jpeg|.gif|.tbn", False, False, last_folder)
-            if not icon or not icon.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".tbn")):
+        original = xbmc.getInfoLabel("Skin.String(TopBarCustomMenuIcon)") or default_icon
+        icon, folder = original, None
+        while True:
+            choices = [Listitem("Change icon", offscreen=True),
+                       Listitem("Restore default icon", offscreen=True)]
+            choices[0].setArt({"icon": icon, "thumb": icon})
+            choices[1].setArt({"icon": default_icon, "thumb": default_icon})
+            choice = select_management("Custom menu icon", choices, use_details=True)
+            if choice == CANCEL:
                 return
-
-            xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % (icon.rsplit("/", 1)[0] + "/"))
-            xbmc.executebuiltin("Skin.SetString(TopBarCustomMenuIcon,%s)" % icon)
+            if choice == SAVE:
+                break
+            if choice == 0:
+                last_folder = folder or xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)")
+                if not last_folder or not xbmcvfs.exists(last_folder):
+                    last_folder = "special://skin/extras/topbar/"
+                result = dialog.browse(2, "Select custom menu icon", "pictures", ".png|.jpg|.jpeg|.gif|.tbn", False, False, last_folder)
+                if result and result.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".tbn")):
+                    icon = result
+                    folder = icon.rsplit("/", 1)[0] + "/"
+            elif choice == 1:
+                icon = default_icon
+        if folder:
+            xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % folder)
+        if icon != original:
+            xbmc.executebuiltin("Skin.SetString(TopBarCustomMenuIcon,%s)" % quoted_skin_string(icon))
             self.make_topbar_custom_menu_xml(self.fetch_current_cpaths(), topbar_icon=icon)
-            return
-
-        xbmc.executebuiltin("Skin.SetString(TopBarCustomMenuIcon,%s)" % default_icon)
-        self.make_topbar_custom_menu_xml(self.fetch_current_cpaths(), topbar_icon=default_icon)
 
     def manage_topbar_custom_menu(self):
-        active_cpaths = self.fetch_current_cpaths()
-        menu_choices = ["Custom menu %s : %s" % (count, active_cpaths.get(count, {}).get("cpath_header", "")) for count in range(1, max_topbar_custom_menu_items + 1)]
+        with self.management_draft() as edit:
+            edit["save"] = self._edit_topbar_custom_menu()
+        if edit["committed"]:
+            self.finish_management_update()
 
-        choice = dialog.select("Manage custom menu", menu_choices)
-        if choice == -1:
-            return
+    def _edit_topbar_custom_menu(self):
+        while True:
+            active_cpaths = self.fetch_current_cpaths()
+            menu_choices = ["Custom menu %s : %s" % (count, status_label(active_cpaths.get(count, {}).get("cpath_header", ""), active_cpaths.get(count, {}).get("disabled"))) for count in range(1, max_topbar_custom_menu_items + 1)]
 
-        position = choice + 1
-        cpath_setting = "%s.%s" % (self.cpath_setting, position)
+            heading = xbmc.getInfoLabel("Skin.String(TopBarCustomMenuLabel)") or "Custom Menu"
+            choice = select_management("Manage %s" % heading, menu_choices)
+            if choice in (SAVE, CANCEL):
+                return choice == SAVE
 
-        if position in active_cpaths:
-            self.manage_action(cpath_setting, "topbar_custom_menu")
-        else:
-            result = self.path_browser(allow_actions=True, allow_dialogs=True)
-            if result:
-                label = dialog.input("Set custom menu label", defaultt=result.get("label", ""))
-                if label:
-                    self.add_cpath_to_database(cpath_setting, result.get("file", ""), label, "", "")
+            position = choice + 1
+            cpath_setting = "%s.%s" % (self.cpath_setting, position)
 
-        if self.refresh_cpaths:
-            self.make_topbar_custom_menu_xml(self.fetch_current_cpaths())
-
-        return self.manage_topbar_custom_menu()
+            if position in active_cpaths:
+                self.manage_action(cpath_setting, "topbar_custom_menu")
+            else:
+                result = self.path_browser(allow_actions=True, allow_dialogs=True)
+                if result:
+                    label = dialog.input("Set custom menu label", defaultt=result.get("label", ""))
+                    if label:
+                        self.add_cpath_to_database(cpath_setting, result.get("file", ""), label, "", "")
 
     # -------------------------------------------------
     # WIDGET CONFIGURATION
@@ -1083,28 +1577,37 @@ class CPaths:
 
         load_all_menu_labels()
 
-        xbmc.executebuiltin("Skin.SetString(MenuMovieLabelDB,%s)" % default_movie_value)
-        xbmc.executebuiltin("Skin.SetString(MenuTVShowLabelDB,%s)" % default_tvshow_value)
-        xbmc.executebuiltin("Skin.SetString(MenuCustom1LabelDB,%s)" % default_custom1_value)
-        xbmc.executebuiltin("Skin.SetString(MenuCustom2LabelDB,%s)" % default_custom2_value)
-        xbmc.executebuiltin("Skin.SetString(MenuCustom3LabelDB,%s)" % default_custom3_value)
-        xbmc.executebuiltin("Skin.SetString(MenuCustom4LabelDB,%s)" % default_custom4_value)
-        xbmc.executebuiltin("Skin.SetString(MenuCustom5LabelDB,%s)" % default_custom5_value)
-        xbmc.executebuiltin("Skin.SetString(MenuCustom6LabelDB,%s)" % default_custom6_value)
+        xbmc.executebuiltin("Skin.SetString(MenuMovieLabelDB,%s)" % quoted_skin_string(default_movie_value))
+        xbmc.executebuiltin("Skin.SetString(MenuTVShowLabelDB,%s)" % quoted_skin_string(default_tvshow_value))
+        xbmc.executebuiltin("Skin.SetString(MenuCustom1LabelDB,%s)" % quoted_skin_string(default_custom1_value))
+        xbmc.executebuiltin("Skin.SetString(MenuCustom2LabelDB,%s)" % quoted_skin_string(default_custom2_value))
+        xbmc.executebuiltin("Skin.SetString(MenuCustom3LabelDB,%s)" % quoted_skin_string(default_custom3_value))
+        xbmc.executebuiltin("Skin.SetString(MenuCustom4LabelDB,%s)" % quoted_skin_string(default_custom4_value))
+        xbmc.executebuiltin("Skin.SetString(MenuCustom5LabelDB,%s)" % quoted_skin_string(default_custom5_value))
+        xbmc.executebuiltin("Skin.SetString(MenuCustom6LabelDB,%s)" % quoted_skin_string(default_custom6_value))
 
-    def manage_action(self, cpath_setting, context="widget"):
-        choices = [("Rename", "rename_path"), ("Remake", "remake_path"), ("Remove", "clear_path"),]
+    def manage_action(self, cpath_setting, context="widget", confirm=False):
+        choices = [("Rename", "rename_path"), ("Rebuild", "remake_path"), ("Remove", "clear_path"),]
         if context in ("widget", "submenu", "topbar_custom_menu"):
-            choices = [("Move up", "move_up"), ("Move down", "move_down"),] + choices
+            choices = list(zip(MOVE_OPTIONS, ("move_up", "move_down", "move_to_top", "move_to_bottom"))) + choices
         if context == "widget":
-            choices.insert(2, ("Display type", "display_type"))
+            choices.insert(4, ("Display type", "display_type"))
 
-        choice = dialog.select("%s options" % self.path_type.capitalize().replace("_", " "), [i[0] for i in choices],)
-        if choice == -1:
-            return None
+        if context in ("widget", "submenu", "topbar_custom_menu"):
+            existing = self.fetch_one_cpath(cpath_setting)
+            choices.insert(-1, (toggle_label(existing.get("disabled")), "toggle_disabled"))
+
+        heading = "%s options" % self.path_type.capitalize().replace("_", " ")
+        labels = [i[0] for i in choices]
+        choice = select_management(heading, labels) if confirm else dialog.select(heading, labels)
+        if choice in (SAVE, CANCEL):
+            return choice if confirm else None
 
         action = choices[choice][1]
-        if action in ["move_up", "move_down"]:
+        if action in ("move_to_top", "move_to_bottom"):
+            self.move_item_to_edge(cpath_setting, to_top=action == "move_to_top")
+
+        elif action in ["move_up", "move_down"]:
             parts = cpath_setting.split(".")
             if len(parts) < 3 or not parts[-1].isdigit():
                 dialog.ok("FENtastic", "Cannot move this %s" % context)
@@ -1125,13 +1628,16 @@ class CPaths:
             self.swap_widgets(parts, current_order, new_order)
 
         elif action == "remake_path":
-            self.remove_cpath_from_database(cpath_setting)
+            if context == "widget":
+                existing = self.fetch_one_cpath(cpath_setting)
+                if existing:
+                    # Keep the original widget until the new configuration is saved.
+                    self.choose_widget_kind(cpath_setting, existing["cpath_type"])
+                return None
             result = self.path_browser(allow_no_path=(context == "main_menu"), allow_actions=(context in ("main_menu", "submenu", "topbar_custom_menu")), allow_dialogs=(context in ("submenu", "topbar_custom_menu")))
             if result:
                 cpath_path = result.get("file", None)
-                if context == "widget":
-                    self.handle_widget_remake(result, cpath_setting)
-                elif context == "submenu":
+                if context == "submenu":
                     label = dialog.input("Set submenu label", defaultt=result.get("label", ""))
                     if label:
                         self.add_cpath_to_database(cpath_setting, cpath_path, label, "", "")
@@ -1145,8 +1651,6 @@ class CPaths:
                     if not cpath_header:
                         return None
                     self.add_cpath_to_database(cpath_setting, cpath_path, cpath_header, "", "")
-                    self.make_main_menu_xml(self.fetch_current_cpaths())
-                    dialog.ok("FENtastic", "Main menu remade")
 
         elif action == "rename_path":
             result = self.fetch_one_cpath(cpath_setting)
@@ -1180,20 +1684,9 @@ class CPaths:
                     self.update_cpath_in_database(cpath_setting, cpath_path, cpath_header, "", "")
             elif context == "main_menu":
                 cpath_header = self.main_menu_header(default_header)
-                if not cpath_header or cpath_header.strip() == "":
-                    cpath_map = {
-                        "movie.main_menu": xbmc.getLocalizedString(342),
-                        "tvshow.main_menu": xbmc.getLocalizedString(20343),
-                        "custom1.main_menu": "Custom 1",
-                        "custom2.main_menu": "Custom 2",
-                        "custom3.main_menu": "Custom 3",
-                        "custom4.main_menu": "Custom 4",
-                        "custom5.main_menu": "Custom 5",
-                        "custom6.main_menu": "Custom 6",
-                    }
-                    cpath_header = cpath_map.get(cpath_setting, "Default main menu label not found")
+                if not cpath_header or not cpath_header.strip():
+                    return None
                 self.update_cpath_in_database(cpath_setting, cpath_path, cpath_header, "", "")
-                self.make_main_menu_xml(self.fetch_current_cpaths())
 
         elif action == "display_type":
             result = self.fetch_one_cpath(cpath_setting)
@@ -1203,14 +1696,71 @@ class CPaths:
             cpath_header = result.get("cpath_header", None)
             if not cpath_path:
                 return None
-            self.create_and_update_widget(cpath_setting, cpath_path, cpath_header, add_to_db=False)
+            self.create_and_update_widget(cpath_setting, cpath_path, cpath_header, add_to_db=False,
+                                          stacked=(result.get("cpath_type") or "").endswith("Stacked"))
+
+        elif action == "toggle_disabled":
+            self.toggle_cpath_disabled(cpath_setting)
 
         elif action == "clear_path":
             self.remove_cpath_from_database(cpath_setting)
-            if context == "main_menu":
-                self.make_default_xml()
-                dialog.ok("FENtastic", "Path cleared")
         return None
+
+    def move_item_to_edge(self, cpath_setting, to_top):
+        """Move a configured item, preserving all other items and empty slots."""
+        parts = cpath_setting.split(".")
+        if (len(parts) != 3 or not parts[2].isdigit()
+                or ".".join(parts[:2]) != self.cpath_setting):
+            return
+        if parts[1] == "widget":
+            max_items, item_name = max_widgets, "widget"
+        elif parts[1] == "submenu":
+            max_items, item_name = max_submenu_items, "submenu item"
+        elif self.cpath_setting == "topbar.custom_menu":
+            max_items, item_name = max_topbar_custom_menu_items, "custom menu item"
+        else:
+            return
+        current_slot = int(parts[2])
+        if not 1 <= current_slot <= max_items:
+            return
+        slot_keys = ["%s.%d" % (self.cpath_setting, slot) for slot in range(1, max_items + 1)]
+        if cpath_setting != slot_keys[current_slot - 1]:
+            return
+
+        try:
+            # A single transaction avoids leaving partially moved items if a
+            # database operation fails. Lock before reading the occupied slots.
+            with self.dbcon:
+                self.dbcon.execute("BEGIN IMMEDIATE")
+                placeholders = ",".join("?" for _ in slot_keys)
+                rows = self.dbcur.execute(
+                    "SELECT cpath_setting FROM custom_paths WHERE cpath_setting IN (%s)" % placeholders,
+                    slot_keys,
+                ).fetchall()
+                configured = {row[0] for row in rows}
+                order = [key for key in slot_keys if key in configured]
+                if cpath_setting not in configured:
+                    return
+                index = order.index(cpath_setting)
+                destination = 0 if to_top else len(order) - 1
+                if index == destination:
+                    return
+
+                # Reserve the moved item under a unique temporary key, then
+                # shift the intervening occupied slots through the resulting gap.
+                # The row's source, label, type and tab JSON are never modified.
+                temporary = "%s.reorder.%s" % (self.cpath_setting, uuid.uuid4().hex)
+                statement = "UPDATE custom_paths SET cpath_setting = ? WHERE cpath_setting = ?"
+                self.dbcur.execute(statement, (temporary, cpath_setting))
+                step = -1 if to_top else 1
+                while index != destination:
+                    self.dbcur.execute(statement, (order[index], order[index + step]))
+                    index += step
+                self.dbcur.execute(statement, (order[destination], temporary))
+            self.refresh_cpaths = True
+        except database.Error as exc:
+            xbmc.log("FENtastic: unable to reorder %s: %s" % (item_name, exc), xbmc.LOGERROR)
+            dialog.ok("FENtastic", "Unable to reorder this %s. No changes were saved." % item_name)
 
     def swap_widgets(self, parts, current_order, new_order):
         current_widget = f"{parts[0]}.{parts[1]}.{current_order}"
@@ -1221,40 +1771,55 @@ class CPaths:
         self.dbcur.execute("UPDATE custom_paths SET cpath_setting = ? WHERE cpath_setting = ?", (adjacent_widget, f"{parts[0]}.{parts[1]}.temp"),)
         self.dbcon.commit()
 
-    def handle_widget_remake(self, result, cpath_setting):
-        cpath_path, default_header = result.get("file", None), result.get("label", None)
-        cpath_header = self.widget_header(default_header)
-        self.create_and_update_widget(cpath_setting, cpath_path, cpath_header)
-
-    def create_and_update_widget(self, cpath_setting, cpath_path, cpath_header, add_to_db=True):
-        widget_type = self.widget_type(cpath_path=cpath_path)
+    def create_and_update_widget(self, cpath_setting, cpath_path, cpath_header, add_to_db=True, stacked=False):
+        if not cpath_path or not cpath_header:
+            return False
+        # Favourites only support Poster and BigPoster; they cannot serve as
+        # the category source for a stacked widget.
+        if stacked and is_favourites_path(cpath_path):
+            dialog.ok("Stacked widget", "Favourites cannot be used as a stacked widget source. Choose a category or folder listing instead.")
+            return False
+        label = "Choose stacked widget display type" if stacked else "Choose widget display type"
+        widget_type = self.widget_type(label=label, cpath_path=cpath_path)
         if not widget_type:
-            return
-        if widget_type[0] == "Category" and dialog.yesno("Stacked widget", "Make [COLOR accent_color][B]%s[/B][/COLOR] a stacked widget?" % cpath_header,):
-            widget_type = self.widget_type(label="Choose stacked widget display type", cpath_path=cpath_path)
-            if not widget_type:
-                return
-            cpath_type, cpath_label = "%sStacked" % widget_type[1], "%s | Stacked (%s) | Category" % (cpath_header, widget_type[0])
+            return False
+        if stacked:
+            cpath_type = "%sStacked" % widget_type[1]
+            cpath_label = "%s | Stacked (%s) | Category" % (cpath_header, widget_type[0])
         else:
-            cpath_type, cpath_label = widget_type[1], "%s | %s" % (cpath_header, widget_type[0],)
+            cpath_type, cpath_label = widget_type[1], "%s | %s" % (cpath_header, widget_type[0])
         if add_to_db:
             self.add_cpath_to_database(cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label)
         else:
             self.update_cpath_in_database(cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label)
+        return True
 
     # -------------------------------------------------
     # SKIN RELOAD AND REBUILD
     # -------------------------------------------------
     def reload_skin(self):
-        if window.getProperty("fentastic.clear_path_refresh") == "true":
+        key = "fentastic.clear_path_refresh"
+        if window.getProperty(key) == "true":
             return
-        window.setProperty("fentastic.clear_path_refresh", "true")
-        while xbmcgui.getCurrentWindowId() == 10035:
-            xbmc.sleep(500)
-        window.setProperty("fentastic.clear_path_refresh", "")
-        xbmc.sleep(200)
-        xbmc.executebuiltin("ReloadSkin()")
-        starting_widgets()
+        window.setProperty(key, "true")
+        monitor = xbmc.Monitor()
+        try:
+            for _ in range(120):
+                if monitor.abortRequested():
+                    return
+                if xbmcgui.getCurrentWindowId() != 10035:
+                    break
+                if monitor.waitForAbort(0.5):
+                    return
+            else:
+                xbmc.log("FENtastic: reload deferred; settings window still open", xbmc.LOGWARNING)
+                return
+            if monitor.waitForAbort(0.2):
+                return
+            xbmc.executebuiltin("ReloadSkin()", True)
+            starting_widgets()
+        finally:
+            window.clearProperty(key)
 
     def clean_header(self, header):
         return header.replace("[B]", "").replace("[/B]", "").replace(" >>", "")
@@ -1275,7 +1840,7 @@ class CPaths:
         else:
             self.make_default_xml()
 
-    def make_default_xml(self, reload_skin=True):
+    def make_default_xml(self, reload_skin=True, prepare_only=False):
             item = default_xmls[self.cpath_setting]
 
             if self.path_type == "widget":
@@ -1307,9 +1872,12 @@ class CPaths:
 
             xml_file = "special://skin/xml/%s.xml" % item[0]
 
-            with xbmcvfs.File(xml_file, "w") as f:
-                f.write(final_format)
+            if prepare_only:
+                return xml_file, final_format
+            atomic_xml_write(xml_file, final_format)
 
+            if self.path_type == "widget" and xbmc.getCondVisibility("Skin.HasSetting(ConfluenceLookFeel)"):
+                window.setProperty("fentastic.confluence.refresh", "true")
             self.update_skin_strings()
 
             if reload_skin:
@@ -1319,6 +1887,10 @@ class CPaths:
 # -------------------------------------------------
 # MENU MANAGEMENT
 # -------------------------------------------------
+def _management_heading(string_id, fallback):
+    return xbmc.getLocalizedString(string_id) or fallback
+
+
 def _eligible_menu_types():
     from modules.main_menu_order import get_eligible_configurable_menu_types
 
@@ -1328,35 +1900,40 @@ def _eligible_menu_types():
 def manage_submenus():
     menu_types = _eligible_menu_types()
     if not menu_types:
-        dialog.ok("FENtastic", "No configured main menu items are currently enabled.")
+        dialog.ok("FENtastic", "No configured main menu items are available.")
         return
-    choice = dialog.select("Choose main menu item", [item[0] for item in menu_types])
+    choice = dialog.select(_management_heading(31984, "Manage all submenus"), [item[0] for item in menu_types])
     if choice == -1:
         return
-    return CPaths("%s.submenu" % menu_types[choice][1]).manage_submenu()
+    with closing(CPaths("%s.submenu" % menu_types[choice][1])) as cpaths:
+        return cpaths.manage_submenu()
 
 
 def manage_widget_menus():
     menu_types = _eligible_menu_types()
     if not menu_types:
-        dialog.ok("FENtastic", "No configured main menu items are currently enabled.")
+        dialog.ok("FENtastic", "No configured main menu items are available.")
         return
-    choice = dialog.select("Choose main menu item", [item[0] for item in menu_types])
+    choice = dialog.select(_management_heading(31983, "Manage all widgets"), [item[0] for item in menu_types])
     if choice == -1:
         return
-    return CPaths("%s.widget" % menu_types[choice][1]).manage_widgets()
+    with closing(CPaths("%s.widget" % menu_types[choice][1])) as cpaths:
+        return cpaths.manage_widgets()
 
 
 def set_topbar_custom_menu_heading():
-    return CPaths("topbar.custom_menu").set_topbar_custom_menu_heading()
+    with closing(CPaths("topbar.custom_menu")) as cpaths:
+        return cpaths.set_topbar_custom_menu_heading()
 
 
 def manage_topbar_custom_menu_icon():
-    return CPaths("topbar.custom_menu").manage_topbar_custom_menu_icon()
+    with closing(CPaths("topbar.custom_menu")) as cpaths:
+        return cpaths.manage_topbar_custom_menu_icon()
 
 
 def manage_topbar_custom_menu():
-    return CPaths("topbar.custom_menu").manage_topbar_custom_menu()
+    with closing(CPaths("topbar.custom_menu")) as cpaths:
+        return cpaths.manage_topbar_custom_menu()
 
 
 # -------------------------------------------------
@@ -1377,55 +1954,58 @@ def manage_main_menu_icon(cpath_setting):
     }
     heading = heading_map.get(media_type, "Main menu icon")
 
-    current_icon = xbmc.getInfoLabel("Skin.String(%s)" % cpath_setting)
-
-    items = []
-
-    li_set = Listitem("Set / change icon", offscreen=True)
-    if current_icon:
-        li_set.setArt({"icon": current_icon, "thumb": current_icon})
-        li_set.setLabel2(current_icon)
-    items.append(li_set)
-
-    li_clear = Listitem("Clear custom icon", offscreen=True)
-    if current_icon:
-        li_clear.setArt({"icon": current_icon, "thumb": current_icon})
-    items.append(li_clear)
-
-    choice = dialog.select(heading, items, useDetails=True)
-    if choice == -1:
-        return
-
-    # OPTION 1: Set / change icon
-    if choice == 0:
-        last_folder = xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)")
-        if not last_folder or not xbmcvfs.exists(last_folder):
-            last_folder = "special://skin/extras/icons/"
-
-        icon = dialog.browse(2, "Select icon image", "pictures", ".png|.jpg|.jpeg|.gif|.tbn", False, False, last_folder,)
-        if not icon:
+    original = xbmc.getInfoLabel("Skin.String(%s)" % cpath_setting)
+    icon, folder = original, None
+    while True:
+        items = [Listitem("Change icon", offscreen=True),
+                 Listitem("Restore default icon", offscreen=True)]
+        if icon:
+            for item in items:
+                item.setArt({"icon": icon, "thumb": icon})
+        choice = select_management(heading, items, use_details=True)
+        if choice == CANCEL:
             return
-
-        folder_only = icon.rsplit("/", 1)[0] + "/"
-        xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % folder_only)
-
-        xbmc.executebuiltin("Skin.SetString(%s,%s)" % (cpath_setting, icon))
-        xbmcgui.Dialog().notification("FENtastic", "Main menu icon updated", icon, 3000)
-
-    # OPTION 2: Clear icon
-    elif choice == 1 and current_icon:
-        xbmc.executebuiltin("Skin.SetString(%s,)" % cpath_setting)
-        xbmcgui.Dialog().notification("FENtastic", "Main menu icon cleared", "", 3000)
+        if choice == SAVE:
+            break
+        if choice == 0:
+            last_folder = folder or xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)")
+            if not last_folder or not xbmcvfs.exists(last_folder):
+                last_folder = "special://skin/extras/icons/"
+            result = dialog.browse(2, "Select icon image", "pictures", ".png|.jpg|.jpeg|.gif|.tbn", False, False, last_folder)
+            if result and result.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".tbn")):
+                icon = result
+                folder = icon.rsplit("/", 1)[0] + "/"
+        elif choice == 1:
+            icon = ""
+    if folder:
+        xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % folder)
+    if icon == original:
+        return
+    xbmc.executebuiltin("Skin.SetString(%s,%s)" % (cpath_setting, quoted_skin_string(icon)))
+    xbmcgui.Dialog().notification("FENtastic", "Main menu icon updated" if icon else "Main menu icon cleared", icon, 3000)
 
     xbmc.sleep(150)
     main_menu_key = "%s.main_menu" % media_type
-    CPaths(main_menu_key).remake_main_menus()
+    with closing(CPaths(main_menu_key)) as cpaths:
+        cpaths.remake_main_menus()
 
     
 # -------------------------------------------------
-# REMAKE MENUS/WIDGETS
+# REBUILD MENUS/WIDGETS
 # -------------------------------------------------
-def remake_all_cpaths(silent=False):
+def restore_missing_search_history_include():
+    name = "script-fentastic-search_history.xml"
+    destination = xbmcvfs.translatePath("special://skin/xml/" + name)
+    if xbmcvfs.exists(destination):
+        return False
+    source = xbmcvfs.translatePath("special://skin/resources/default_configs/" + name)
+    with open(source, encoding="utf-8-sig") as stream:
+        atomic_xml_write(destination, stream.read())
+    return True
+
+
+def remake_all_cpaths(silent=False, inherit_menu_order=True):
+    restore_missing_search_history_include()
     for item in (
         "movie.widget",
         "tvshow.widget",
@@ -1436,13 +2016,13 @@ def remake_all_cpaths(silent=False):
         "custom5.widget",
         "custom6.widget",
     ):
-        cpaths = CPaths(item)
-        cpaths.refresh_cpaths = True
-        active_cpaths = cpaths.fetch_current_cpaths()
-        if active_cpaths:
-            cpaths.make_widget_xml(active_cpaths, reload_skin=False)
-        else:
-            cpaths.make_default_xml(reload_skin=False)
+        with closing(CPaths(item)) as cpaths:
+            cpaths.refresh_cpaths = True
+            active_cpaths = cpaths.fetch_current_cpaths()
+            if active_cpaths:
+                cpaths.make_widget_xml(active_cpaths, reload_skin=False)
+            else:
+                cpaths.make_default_xml(reload_skin=False)
 
     for item in (
         "movie.main_menu",
@@ -1454,93 +2034,167 @@ def remake_all_cpaths(silent=False):
         "custom5.main_menu",
         "custom6.main_menu",
     ):
-        cpaths = CPaths(item)
-        cpaths.refresh_cpaths = True
-        active_cpaths = cpaths.fetch_current_cpaths()
-        if active_cpaths:
-            cpaths.make_main_menu_xml(active_cpaths, reload_skin=False)
-        else:
-            cpaths.make_default_xml(reload_skin=False)
+        with closing(CPaths(item)) as cpaths:
+            cpaths.refresh_cpaths = True
+            active_cpaths = cpaths.fetch_current_cpaths()
+            if active_cpaths:
+                cpaths.make_main_menu_xml(active_cpaths, reload_skin=False)
+            else:
+                cpaths.make_default_xml(reload_skin=False)
 
     for media_type in submenu_types:
-        submenu = CPaths("%s.submenu" % media_type)
-        submenu.refresh_cpaths = True
-        submenu.make_submenu_xml(submenu.fetch_current_cpaths(), reload_skin=False)
+        with closing(CPaths("%s.submenu" % media_type)) as submenu:
+            submenu.refresh_cpaths = True
+            submenu.make_submenu_xml(submenu.fetch_current_cpaths(), reload_skin=False)
 
-    topbar_menu = CPaths("topbar.custom_menu")
-    topbar_menu.refresh_cpaths = True
-    topbar_menu.make_topbar_custom_menu_xml(
-        topbar_menu.fetch_current_cpaths(),
-        reload_skin=False,
-    )
+    with closing(CPaths("topbar.custom_menu")) as topbar_menu:
+        topbar_menu.refresh_cpaths = True
+        topbar_menu.make_topbar_custom_menu_xml(
+            topbar_menu.fetch_current_cpaths(),
+            reload_skin=False,
+        )
 
-    from modules.main_menu_order import reset_main_menu_order
-    reset_main_menu_order(reload_skin=False)
+    from modules.main_menu_order import restore_saved_main_menu_order
+    restore_saved_main_menu_order(inherit_current=inherit_menu_order)
 
-    xbmc.executebuiltin("ReloadSkin()")
+    invalidate_stacked_widgets()
+    xbmc.executebuiltin("ReloadSkin()", True)
     starting_widgets()
 
     if not silent:
-        xbmcgui.Dialog().ok("FENtastic", "Menus and widgets remade")
+        xbmcgui.Dialog().ok("FENtastic", "Menus and widgets rebuilt")
 
 
 # -------------------------------------------------
 # WIDGET STARTUP
 # -------------------------------------------------
-def starting_widgets():
+STACKED_WIDGET_SECTIONS = {
+    "movie": 19010,
+    "tvshow": 22010,
+    "custom1": 23010,
+    "custom2": 24010,
+    "custom3": 25010,
+    "custom4": 26010,
+    "custom5": 27010,
+    "custom6": 28010,
+}
+
+
+def enabled_widget_sections():
+    return tuple(section for section in STACKED_WIDGET_SECTIONS if not home_menu_disabled(section))
+
+
+def configured_stacked_sources(enabled_sections):
+    """Read stacked sources once, without holding SQLite open during provider calls."""
+    enabled = set(enabled_sections)
+    with closing(CPaths("movie.widget")) as paths:
+        rows = paths.dbcur.execute(
+            "SELECT cpath_setting, cpath_path, cpath_type FROM custom_paths "
+            "WHERE cpath_setting LIKE '%.widget.%'" + enabled_sql(paths.dbcon)
+        ).fetchall()
+    sources = {}
+    for setting, source, kind in rows:
+        if "Stacked" not in (kind or "") or not source:
+            continue
+        parts = setting.split(".")
+        if len(parts) != 3 or parts[0] not in enabled or not parts[2].isdigit():
+            continue
+        slot = int(parts[2])
+        if 1 <= slot <= max_widgets:
+            sources.setdefault(parts[0], {})[slot] = source
+    return sources
+
+
+def invalidate_stacked_widgets():
+    """Discard only ephemeral stacked-widget state after a configuration restore."""
     window = xbmcgui.Window(10000)
-    window.setProperty("fentastic.starting_widgets", "finished")
-    for item in (
-        "movie.widget",
-        "tvshow.widget",
-        "custom1.widget",
-        "custom2.widget",
-        "custom3.widget",
-        "custom4.widget",
-        "custom5.widget",
-        "custom6.widget",
-    ):
-        try:
-            active_cpaths = CPaths(item).fetch_current_cpaths()
-            if not active_cpaths:
-                continue
-            widget_type = item.split(".")[0]
-            widget_type_id = {
-                "movie": 19010,
-                "tvshow": 22010,
-                "custom1": 23010,
-                "custom2": 24010,
-                "custom3": 25010,
-                "custom4": 26010,
-                "custom5": 27010,
-                "custom6": 28010,
-            }
-            base_list_id = widget_type_id.get(widget_type)
-            for count in range(1, 11):
-                active_widget = active_cpaths.get(count, {})
-                if not active_widget:
-                    continue
-                if "Stacked" not in active_widget["cpath_label"]:
-                    continue
-                cpath_setting = active_widget["cpath_setting"]
-                if not cpath_setting:
-                    continue
-                try:
-                    list_id = base_list_id + int(cpath_setting.split(".")[2])
-                except:
-                    continue
-                try:
-                    first_item = files_get_directory(active_widget["cpath_path"])[0]
-                except:
-                    continue
-                if not first_item:
-                    continue
-                cpath_label, cpath_path = first_item["label"], first_item["file"]
-                window.setProperty("fentastic.%s.label" % list_id, cpath_label)
-                window.setProperty("fentastic.%s.path" % list_id, cpath_path)
-        except:
-            pass
+    key = "fentastic.starting_widgets"
+    window.clearProperty(key + ".generation")
+    window.clearProperty(key)
+    window.clearProperty(key + ".sections")
+    for base in STACKED_WIDGET_SECTIONS.values():
+        for slot in range(1, max_widgets + 1):
+            for suffix in ("path", "label"):
+                prop = "fentastic.%s.%s" % (base + slot, suffix)
+                if window.getProperty(prop):
+                    window.clearProperty(prop)
+
+
+def starting_widgets(only_new=False):
+    if xbmc.getCondVisibility("Skin.HasSetting(ConfluenceLookFeel)"):
+        return
+    window = xbmcgui.Window(10000)
+    key = "fentastic.starting_widgets"
+    sections_key = key + ".sections"
+    if window.getProperty(key) == "running":
+        return
+    sections = enabled_widget_sections()
+    generation_key = key + ".generation"
+    generation = uuid.uuid4().hex
+    previous = set(window.getProperty(sections_key).split(","))
+    if only_new and window.getProperty(key) == "finished":
+        targets = [section for section in sections if section not in previous]
+        if not targets:
+            enabled = ",".join(sections)
+            if window.getProperty(sections_key) != enabled:
+                window.setProperty(sections_key, enabled)
+            return
+    else:
+        targets = sections
+
+    window.setProperty(generation_key, generation)
+    window.setProperty(key, "running")
+    monitor = xbmc.Monitor()
+    first_items = {}
+
+    def cancelled():
+        return (monitor.abortRequested() or window.getProperty(generation_key) != generation
+                or xbmc.getCondVisibility("Skin.HasSetting(ConfluenceLookFeel)"))
     try:
-        del window
-    except:
-        pass
+        sources = configured_stacked_sources(targets)
+        for section in targets:
+            if cancelled():
+                return
+            try:
+                base_list_id = STACKED_WIDGET_SECTIONS[section]
+                for count, source in sorted(sources.get(section, {}).items()):
+                    if cancelled():
+                        return
+                    addon_id = get_plugin_addon_id(source)
+                    if addon_id and not xbmc.getCondVisibility("System.HasAddon(%s)" % addon_id):
+                        continue
+                    list_id = base_list_id + count
+                    path_key = "fentastic.%s.path" % list_id
+                    label_key = "fentastic.%s.label" % list_id
+                    previous_path = window.getProperty(path_key)
+                    if source not in first_items:
+                        items = files_get_directory(source) or []
+                        first = items[0] if items else {}
+                        if first.get("label") and first.get("file"):
+                            first_items[source] = (first["label"], first["file"])
+                    if source not in first_items:
+                        continue
+                    label, path = first_items[source]
+                    if cancelled():
+                        return
+                    if window.getProperty(path_key) != previous_path:
+                        continue
+                    if window.getProperty(label_key) != label:
+                        window.setProperty(label_key, label)
+                    if window.getProperty(path_key) != path:
+                        window.setProperty(path_key, path)
+            except (OSError, database.Error, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                xbmc.log("FENtastic: stacked widget initialization failed for %s (%s)" % (section, type(exc).__name__), xbmc.LOGWARNING)
+    except (OSError, database.Error, RuntimeError, ValueError, TypeError) as exc:
+        xbmc.log("FENtastic: stacked widget preparation failed (%s)" % type(exc).__name__, xbmc.LOGWARNING)
+        if window.getProperty(generation_key) == generation:
+            window.clearProperty(key)
+        return
+    finally:
+        if window.getProperty(generation_key) != generation:
+            pass
+        elif monitor.abortRequested():
+            window.clearProperty(key)
+        elif window.getProperty(key) == "running":
+            window.setProperty(sections_key, ",".join(sections))
+            window.setProperty(key, "finished")

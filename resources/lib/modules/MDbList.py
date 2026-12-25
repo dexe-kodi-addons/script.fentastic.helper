@@ -5,26 +5,27 @@ import time
 import requests
 import json
 import re
+import uuid
 
 # logger = xbmc.log
-dialog = xbmcgui.Dialog()
 settings_path = xbmcvfs.translatePath(
     "special://profile/addon_data/script.fentastic.helper/"
 )
 ratings_database_path = xbmcvfs.translatePath(
     "special://profile/addon_data/script.fentastic.helper/ratings_cache.db"
 )
+CACHE_INVALIDATION = "fentastic.ratings_cache_generation"
 IMAGE_PATH = "special://home/addons/skin.fentastic/resources/rating_images/"
 
 
 def make_session(url="https://"):
     session = requests.Session()
-    session.mount(url, requests.adapters.HTTPAdapter(pool_maxsize=100))
+    session.mount(url, requests.adapters.HTTPAdapter(pool_maxsize=4))
     return session
 
 
 api_url = "https://mdblist.com/api/?apikey=%s&i=%s"
-session = make_session("https://www.mdblist.com/")
+session = make_session("https://mdblist.com/")
 
 
 class MDbListAPI:
@@ -37,16 +38,29 @@ class MDbListAPI:
         if not xbmcvfs.exists(settings_path):
             xbmcvfs.mkdir(settings_path)
         self.dbcon = database.connect(ratings_database_path, timeout=60)
-        self.dbcon.execute(
+        try:
+            self.dbcon.execute(
+                """
+            CREATE TABLE IF NOT EXISTS ratings (
+                imdb_id TEXT PRIMARY KEY,
+                ratings TEXT,
+                last_updated TIMESTAMP
+            );
             """
-        CREATE TABLE IF NOT EXISTS ratings (
-            imdb_id TEXT PRIMARY KEY,
-            ratings TEXT,
-            last_updated TIMESTAMP
-        );
-        """
-        )
-        self.dbcur = self.dbcon.cursor()
+            )
+            self.dbcon.execute(
+                "CREATE TABLE IF NOT EXISTS ratings_generation "
+                "(id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL)"
+            )
+            self.dbcon.execute("INSERT OR IGNORE INTO ratings_generation VALUES (1, 0)")
+            self.dbcon.commit()
+            self.dbcur = self.dbcon.cursor()
+        except Exception:
+            self.dbcon.close()
+            raise
+
+    def close(self):
+        self.dbcon.close()
 
     def datetime_workaround(self, data, str_format):
         try:
@@ -55,20 +69,35 @@ class MDbListAPI:
             datetime_object = dt.datetime(*(time.strptime(data, str_format)[0:6]))
         return datetime_object
 
-    def insert_or_update_ratings(self, imdb_id, ratings):
-        ratings_data = json.dumps(ratings)
-        self.dbcur.execute(
-            """
-            INSERT OR REPLACE INTO ratings (imdb_id, ratings, last_updated)
-            VALUES (?, ?, ?)
-            """,
-            (imdb_id, ratings_data, dt.datetime.now()),
-        )
-        self.dbcon.commit()
+    def cache_generation(self):
+        return self.dbcon.execute(
+            "SELECT generation FROM ratings_generation WHERE id = 1"
+        ).fetchone()[0]
+
+    def insert_or_update_ratings(self, imdb_id, ratings, generation):
+        # A network request started before a clear must not repopulate the DB.
+        # Check and write within one SQLite write transaction.
+        with self.dbcon:
+            self.dbcon.execute("BEGIN IMMEDIATE")
+            if generation != self.cache_generation():
+                return False
+            ratings_data = json.dumps(ratings)
+            self.dbcur.execute(
+                """
+                INSERT OR REPLACE INTO ratings (imdb_id, ratings, last_updated)
+                VALUES (?, ?, ?)
+                """,
+                (imdb_id, ratings_data, dt.datetime.now()),
+            )
+        return True
 
     def delete_all_ratings(self):
-        self.dbcur.execute("DELETE FROM ratings")
-        self.dbcon.commit()
+        with self.dbcon:
+            self.dbcon.execute("BEGIN IMMEDIATE")
+            self.dbcur.execute("DELETE FROM ratings")
+            self.dbcur.execute("UPDATE ratings_generation SET generation = generation + 1 WHERE id = 1")
+        # Window properties are shared by the RunScript and service interpreters.
+        xbmcgui.Window(10000).setProperty(CACHE_INVALIDATION, uuid.uuid4().hex)
         dialog = xbmcgui.Dialog()
         dialog.ok("FENtastic", "All ratings have been cleared from the database.")
 
@@ -80,10 +109,15 @@ class MDbListAPI:
         entry = self.dbcur.fetchone()
         if entry:
             _, ratings_data, last_updated = entry
-            ratings = json.loads(ratings_data)
-            last_updated_date = self.datetime_workaround(
-                last_updated, "%Y-%m-%d %H:%M:%S.%f"
-            )
+            try:
+                ratings = json.loads(ratings_data)
+                last_updated_date = self.datetime_workaround(
+                    last_updated, "%Y-%m-%d %H:%M:%S.%f"
+                )
+                if not isinstance(ratings, dict):
+                    return None
+            except (ValueError, TypeError):
+                return None
             if dt.datetime.now() - last_updated_date < dt.timedelta(days=7):
                 return ratings
         return None
@@ -92,19 +126,21 @@ class MDbListAPI:
         imdb_id = meta.get("imdb_id")
         if not imdb_id or not api_key:
             return {}
+        generation = self.cache_generation()
         cached_info = self.get_cached_info(imdb_id)
         if cached_info:
-            return cached_info
+            return cached_info if generation == self.cache_generation() else {}
         data = self.get_result(imdb_id, api_key)
-        self.insert_or_update_ratings(imdb_id, data)
+        if data and not self.insert_or_update_ratings(imdb_id, data, generation):
+            return {}
         return data
 
     def get_result(self, imdb_id, api_key):
         url = api_url % (api_key, imdb_id)
-        response = requests.get(url)
-        if response.status_code != 200:
-            return {}
-        json_data = response.json()
+        with session.get(url, timeout=(5, 15)) as response:
+            if response.status_code != 200:
+                return {}
+            json_data = response.json()
         ratings = json_data.get("ratings", [])
         data = {}
         for rating in ratings:
@@ -202,4 +238,4 @@ def set_api_key():
     if keyboard.isConfirmed() and keyboard.getText():
         xbmc.executebuiltin(f"Skin.SetString(mdblist_api_key,{keyboard.getText()})")
         from modules.custom_actions import addon_icon
-        dialog.notification('FENtastic Plus', 'mdblist API key set!', addon_icon, 3000)
+        xbmcgui.Dialog().notification('FENtastic Plus', 'mdblist API key set!', addon_icon, 3000)

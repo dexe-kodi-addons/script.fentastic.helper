@@ -34,18 +34,26 @@ class SPaths:
             xbmcvfs.mkdir(ADDON_DATA)
 
         self.dbcon = database.connect(DB_PATH, timeout=20)
-        self.dbcur = self.dbcon.cursor()
-        self.dbcur.execute(
-            "CREATE TABLE IF NOT EXISTS spath ("
-            "spath_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "spath TEXT)"
-        )
-        self.dbcon.commit()
+        try:
+            self.dbcur = self.dbcon.cursor()
+            self.dbcur.execute(
+                "CREATE TABLE IF NOT EXISTS spath ("
+                "spath_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "spath TEXT)"
+            )
+            self.dbcon.commit()
+        except Exception:
+            self.dbcon.close()
+            raise
 
     def fetch_all_spaths(self):
         return self.dbcur.execute(
-            "SELECT spath_id, spath FROM spath ORDER BY spath_id DESC"
+            "SELECT spath_id, spath FROM spath ORDER BY spath_id DESC LIMIT ?",
+            (MAX_HISTORY_ITEMS,),
         ).fetchall()
+
+    def close(self):
+        self.dbcon.close()
 
     def add_spath(self, term):
         self.dbcur.execute("DELETE FROM spath WHERE spath = ?", (term,))

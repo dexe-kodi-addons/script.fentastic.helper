@@ -13,7 +13,9 @@ from contextlib import closing
 import xbmc
 import xbmcgui
 import xbmcvfs
-from modules.backup_restore import get_backup_directory, skin_id
+from modules.backup_restore import (get_backup_directory, skin_id, config_xml_name,
+                                    GENERATED_CONFIG_XMLS, LEGACY_STATIC_XMLS,
+                                    fill_missing_generated_xmls)
 
 TITLE = 'FENtastic Plus Presets'
 MAX_PRESETS = 6
@@ -38,8 +40,7 @@ def _files():
 
 def _menu_files():
     return sorted(f for f in os.listdir(SKIN_XML) if os.path.isfile(os.path.join(SKIN_XML, f))
-                  and (f.lower().startswith('script-fentastic') and f.lower().endswith('.xml')
-                       or f.lower() == 'includes_mainmenu.xml'))
+                  and config_xml_name(f) is not None)
 
 
 def _active():
@@ -135,8 +136,9 @@ def save_preset():
         # Respect the user's choice before capturing the first preset.
         if enable_top_bar:
             xbmc.executebuiltin('Skin.SetBool(Enable.TopBarMyPresets)')
+        from modules.confluence_shortcuts import snapshot_settings
         with open(SETTINGS, 'rb') as f:
-            settings = f.read()
+            settings = snapshot_settings(f.read())
         _settings(settings)
         if enable_top_bar:
             # Kodi may not have flushed Skin.SetBool to settings.xml yet.
@@ -184,29 +186,76 @@ def restore_preset(filename):
                 raise ValueError('Corrupt preset ZIP')
             names = archive.namelist()
             allowed = {'skin_settings/settings.xml', 'skin_color.json', 'cpath_cache.db'}
-            if any(n not in allowed and not (n.startswith('skin_files/') and
-                   re.fullmatch(r'[A-Za-z0-9_.-]+\.xml', n[11:])) for n in names):
-                raise ValueError('Unexpected file in preset ZIP')
+            if len({name.casefold() for name in names}) != len(names):
+                raise ValueError('Duplicate file in preset ZIP')
+            members = {}
+            for name in names:
+                if name in allowed:
+                    continue
+                if not name.startswith('skin_files/'):
+                    raise ValueError('Unexpected file in preset ZIP')
+                leaf = name[len('skin_files/'):]
+                if leaf.lower() in LEGACY_STATIC_XMLS:
+                    continue  # Never overwrite installed skin dialogs.
+                canonical = config_xml_name(leaf)
+                if canonical is None or canonical in members:
+                    raise ValueError('Unexpected or duplicate menu/widget file in preset ZIP')
+                members[canonical] = name
             if 'skin_settings/settings.xml' not in names or 'skin_color.json' not in names:
                 raise ValueError('Incomplete preset')
-            xmls = [n for n in names if n.startswith('skin_files/')]
-            if not xmls:
+            if not any(name in GENERATED_CONFIG_XMLS for name in members):
                 raise ValueError('Preset has no menu/widget files')
             settings = _settings(archive.read('skin_settings/settings.xml'))
+            # Include live shelf edits when clearing or rolling back settings.
+            from modules.confluence_shortcuts import snapshot_settings
             with open(SETTINGS, 'rb') as f:
-                original_settings = _settings(f.read())
+                original_settings = _settings(snapshot_settings(f.read()))
             color = json.loads(archive.read('skin_color.json').decode('utf-8'))['lookandfeel.skincolors']
             if not isinstance(color, str) or not color:
                 raise ValueError('Invalid skin colour')
-            # Validate all XML before any changes to the live skin.
-            for n in xmls:
-                ET.fromstring(archive.read(n))
+            from modules.main_menu_order import (ORDER_SETTING, DEFAULT_MENU_ORDER, MENU_ITEMS,
+                                                 order_from_xml, normalize_order, serialize_order, render_order)
+            archived_menu = members.pop("Includes_MainMenu.xml", None)
+            # The preset's XML is authoritative. Older presets may only have
+            # a saved setting, or no order at all. Never inherit the live order.
+            if archived_menu:
+                order = order_from_xml(archive.read(archived_menu).decode("utf-8-sig"))
+            else:
+                saved = settings.get(ORDER_SETTING, ("string", ""))[1]
+                known = [item for item in saved.split("|") if item in MENU_ITEMS]
+                order = normalize_order(known or DEFAULT_MENU_ORDER)
+            settings[ORDER_SETTING] = ("string", serialize_order(order))
+            with open(os.path.join(SKIN_XML, "Includes_MainMenu.xml"), encoding="utf-8-sig") as f:
+                menu_text = render_order(f.read(), order)
+            # Stage only recognized generated includes, filling missing legacy
+            # files from current defaults. Preserve the installed static XML.
             with tempfile.TemporaryDirectory(prefix='fentastic_preset_restore_') as temp:
+                staged_xml = os.path.join(temp, 'skin_files')
+                os.makedirs(staged_xml)
+                for canonical, member in members.items():
+                    content = archive.read(member)
+                    ET.fromstring(content)
+                    with open(os.path.join(staged_xml, canonical), 'wb') as f:
+                        f.write(content)
+                fill_missing_generated_xmls(staged_xml)
+                with open(os.path.join(staged_xml, "Includes_MainMenu.xml"), 'w', encoding='utf-8') as f:
+                    f.write(menu_text)
+                from modules.cpath_maker import repair_generated_menu_includes
+                from modules.widget_configs import repair_native_widget_includes
+                repair_generated_menu_includes(staged_xml, strict=True)
+                repair_native_widget_includes(staged_xml, strict=True)
+                xmls = sorted(os.listdir(staged_xml))
+                for name in xmls:
+                    ET.parse(os.path.join(staged_xml, name))
                 originals = {}
                 existing = _menu_files()
-                for n in set(existing) | {os.path.basename(m) for m in xmls}:
+                for n in set(existing) | set(xmls):
                     path = os.path.join(SKIN_XML, n)
-                    originals[n] = open(path, 'rb').read() if os.path.isfile(path) else None
+                    if os.path.isfile(path):
+                        with open(path, 'rb') as f:
+                            originals[n] = f.read()
+                    else:
+                        originals[n] = None
                 old_color = _color('Settings.GetSettingValue')
                 cache_original = os.path.join(temp, 'cache_original.db')
                 if 'cpath_cache.db' in names:
@@ -221,14 +270,12 @@ def restore_preset(filename):
                             with closing(sqlite3.connect(cache_original, timeout=10)) as dst:
                                 src.backup(dst)
                 try:
+                    from modules.backup_restore import _copy_atomic
                     for n in xmls:
-                        dest = os.path.join(SKIN_XML, os.path.basename(n))
-                        staged = dest + '.preset_tmp'
-                        with open(staged, 'wb') as f:
-                            f.write(archive.read(n))
-                        os.replace(staged, dest)
+                        _copy_atomic(os.path.join(staged_xml, n), os.path.join(SKIN_XML, n))
+                    restored_names = {os.path.normcase(n) for n in xmls}
                     for n in existing:
-                        if 'skin_files/' + n not in xmls:
+                        if os.path.normcase(n) not in restored_names and config_xml_name(n) in GENERATED_CONFIG_XMLS:
                             os.remove(os.path.join(SKIN_XML, n))
                     # Preserve the device's backup location and other backup-only settings.
                     settings.pop('backup_directory', None)
@@ -254,6 +301,8 @@ def restore_preset(filename):
                         else:
                             with open(dest, 'wb') as f:
                                 f.write(content)
+                    for key in settings.keys() - original_settings.keys():
+                        xbmc.executebuiltin("Skin.Reset(%s)" % key)
                     for key, value in original_settings.items():
                         if key not in ('backup_directory', 'FENtastic.Preset.SwitchIconOn'):
                             _apply_setting(key, value)
@@ -263,6 +312,9 @@ def restore_preset(filename):
                             with closing(sqlite3.connect(CACHE)) as dst:
                                 src.backup(dst)
                     raise
+        from modules.cpath_maker import invalidate_stacked_widgets
+
+        invalidate_stacked_widgets()
         _set_active(filename)
         # Alternate the top-bar switch graphic after each successful restore.
         xbmc.executebuiltin('Skin.ToggleSetting(FENtastic.Preset.SwitchIconOn)')

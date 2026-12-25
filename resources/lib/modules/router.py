@@ -3,6 +3,7 @@ import os
 import sys
 import xbmc, xbmcgui, xbmcvfs
 from urllib.parse import parse_qsl
+from contextlib import closing
 
 dialog = xbmcgui.Dialog()
 translatePath = xbmcvfs.translatePath
@@ -38,7 +39,14 @@ def routing():
     if mode.startswith("actions."):
         from modules import actions
 
-        return exec("actions.%s(params)" % mode.split(".")[1])
+        action = {
+            "actions.person_search": actions.person_search,
+            "actions.extras": actions.extras,
+        }.get(mode)
+        if action is not None:
+            return action(params)
+        xbmc.log("FENtastic Helper: unsupported action", xbmc.LOGWARNING)
+        return
 
     if mode == "check_for_update":
         from modules.version_monitor import check_for_update
@@ -53,7 +61,8 @@ def routing():
     if mode == "manage_widgets":
         from modules.cpath_maker import CPaths
 
-        return CPaths(_get("cpath_setting")).manage_widgets()
+        with closing(CPaths(_get("cpath_setting"))) as cpaths:
+            return cpaths.manage_widgets()
 
     if mode == "manage_widget_menus":
         from modules.cpath_maker import manage_widget_menus
@@ -63,7 +72,16 @@ def routing():
     if mode == "manage_main_menu_path":
         from modules.cpath_maker import CPaths
 
-        return CPaths(_get("cpath_setting")).manage_main_menu_path()
+        with closing(CPaths(_get("cpath_setting"))) as cpaths:
+            return cpaths.manage_main_menu_path()
+
+    if mode == "manage_confluence_shortcuts":
+        from modules.confluence_shortcuts import manage
+        return manage()
+
+    if mode == "launch_confluence_shortcut":
+        from modules.confluence_shortcuts import launch
+        return launch(_get("slot"))
 
     if mode == "manage_submenus":
         from modules.cpath_maker import manage_submenus
@@ -85,6 +103,16 @@ def routing():
 
         return manage_topbar_custom_menu()
 
+    if mode == "open_topbar_menu":
+        from modules.topbar_order import open_topbar_menu
+
+        return open_topbar_menu()
+
+    if mode in ("sort_topbar", "reset_topbar"):
+        from modules.topbar_order import manage_order
+
+        return manage_order(reset=mode == "reset_topbar")
+
     if mode == "manage_main_menu_order":
         from modules.main_menu_order import manage_main_menu_order
 
@@ -93,7 +121,8 @@ def routing():
     if mode == "manage_submenu":
         from modules.cpath_maker import CPaths
 
-        return CPaths(_get("cpath_setting")).manage_submenu()
+        with closing(CPaths(_get("cpath_setting"))) as cpaths:
+            return cpaths.manage_submenu()
 
     if mode == "manage_main_menu_icon":
         from modules.cpath_maker import manage_main_menu_icon
@@ -105,31 +134,38 @@ def routing():
 
         return starting_widgets()
 
-    if mode == "remake_all_cpaths":
+    if mode in ("remake_all_cpaths", "remake_all_widgets"):
         silent = params.get("silent", "false").lower() == "true"
         from modules.cpath_maker import remake_all_cpaths
 
-        return remake_all_cpaths(silent=silent)
+        remake_all_cpaths(silent=silent)
+        if _get("open_lookfeel", "false").lower() == "true":
+            xbmc.executebuiltin("ActivateWindow(1150)")
+        return
 
     if mode == "search_input":
         from modules.search_utils import SPaths
 
-        return SPaths().search_input()
+        with closing(SPaths()) as search:
+            return search.search_input()
 
     if mode == "remove_all_spaths":
         from modules.search_utils import SPaths
 
-        return SPaths().remove_all_spaths()
+        with closing(SPaths()) as search:
+            return search.remove_all_spaths()
 
     if mode == "re_search":
         from modules.search_utils import SPaths
 
-        return SPaths().re_search()
+        with closing(SPaths()) as search:
+            return search.re_search()
 
     if mode == "open_search_window":
         from modules.search_utils import SPaths
 
-        return SPaths().open_search_window()
+        with closing(SPaths()) as search:
+            return search.open_search_window()
 
     if mode == "set_api_key":
         from modules.MDbList import set_api_key
@@ -139,10 +175,11 @@ def routing():
     if mode == "delete_all_ratings":
         from modules.MDbList import MDbListAPI
 
-        return MDbListAPI().delete_all_ratings()
+        with closing(MDbListAPI()) as api:
+            return api.delete_all_ratings()
 
     if mode == "modify_keymap":
-        from modules.custom_actions import modify_keymap
+        from modules.keymaps import modify_keymap
 
         return modify_keymap()
 
@@ -163,7 +200,8 @@ def routing():
     if mode == 'select_search_provider':
         from modules.search_utils import SPaths
 
-        return SPaths().change_search_provider()
+        with closing(SPaths()) as search:
+            return search.change_search_provider()
 
 
     # -------------------------------------------------
@@ -172,7 +210,8 @@ def routing():
     if mode == 'search_from_history':
         from modules.search_utils import SPaths
 
-        return SPaths().search_from_history()
+        with closing(SPaths()) as search:
+            return search.search_from_history()
 
 
     # -------------------------------------------------
@@ -209,6 +248,10 @@ def routing():
     if mode == "reset_search_background":
         from modules.custom_actions import reset_search_background
         return reset_search_background()
+
+    if mode in ("choose_animated_theme", "cycle_animation_brightness"):
+        from modules.animated_themes import choose_theme, cycle_brightness
+        return choose_theme() if mode == "choose_animated_theme" else cycle_brightness()
 
     if mode == "set_image_logo":
         from modules.custom_actions import set_image_logo
@@ -315,15 +358,13 @@ def routing():
     # -------------------------------------------------
     # Enable/Disable kodi splash
     # -------------------------------------------------
-    if mode == "splash_on":
-        from modules.custom_actions import splash, addon_icon
-        dialog.notification('FENtastic Plus', 'Splash Enabled!', addon_icon, 3000)
-        return splash('true')
+    if mode == "check_splash":
+        from modules.custom_actions import sync_splash_setting
+        return sync_splash_setting()
 
-    if mode == "splash_off":
-        from modules.custom_actions import splash, addon_icon
-        dialog.notification('FENtastic Plus', 'Splash Disabled!', addon_icon, 3000)
-        return splash('false')
+    if mode in ("toggle_splash", "splash_on", "splash_off"):
+        from modules.custom_actions import splash
+        return splash({"splash_on": "true", "splash_off": "false"}.get(mode))
 
 
     # -------------------------------------------------

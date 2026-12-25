@@ -5,10 +5,6 @@ import os
 from xbmcgui import Window
 from xbmc import sleep, getInfoLabel, executebuiltin
 from xbmcvfs import translatePath, exists
-from xbmcaddon import Addon
-from modules.cpath_maker import remake_all_cpaths
-from modules.custom_actions import apply_saved_color
-from modules.backup_restore import enable_pre_config_home_menu_toggles
 
 # from modules.logger import logger
 
@@ -61,6 +57,16 @@ def generated_xml_missing():
         "script-fentastic-main_menu_custom4.xml",
         "script-fentastic-main_menu_custom5.xml",
         "script-fentastic-main_menu_custom6.xml",
+        "script-fentastic-submenu_movie.xml",
+        "script-fentastic-submenu_tvshow.xml",
+        "script-fentastic-submenu_custom1.xml",
+        "script-fentastic-submenu_custom2.xml",
+        "script-fentastic-submenu_custom3.xml",
+        "script-fentastic-submenu_custom4.xml",
+        "script-fentastic-submenu_custom5.xml",
+        "script-fentastic-submenu_custom6.xml",
+        "script-fentastic-topbar_custom_menu.xml",
+        "script-fentastic-search_history.xml",
     )
 
     for file_name in required_files:
@@ -71,6 +77,16 @@ def generated_xml_missing():
 
 
 def check_for_update():
+    key = "fentastic.startup_running"
+    if window.getProperty(key) == "true":
+        return
+    window.setProperty(key, "true")
+    try:
+        _check_for_update()
+    finally:
+        window.clearProperty(key)
+
+def _check_for_update():
     skin_id = "skin.fentastic"
     skin_addon = xbmcaddon.Addon(skin_id)
     current_version = skin_addon.getAddonInfo("version")
@@ -79,15 +95,52 @@ def check_for_update():
     missing_xml = generated_xml_missing()
     version_changed = stored_version != current_version
 
-    if missing_xml:
-        #enable_home_menu_toggles() # Enable menus
-        remake_all_cpaths(silent=True) # Remake menus/widgets
-        
+    if version_changed:
+        from modules.custom_actions import apply_saved_color
+
+        apply_saved_color(reload_skin=False)
+    current_profile = getInfoLabel("System.ProfileName")
+    try:
+        with open(PROFILE_PATH, "r", encoding="utf-8") as f:
+            saved_profile = json.load(f)
+    except (OSError, ValueError):
+        saved_profile = None
+    profile_changed = bool(saved_profile and saved_profile != current_profile)
+    submenu_check_key = "fentastic.menu_includes_checked_v1"
+    submenu_check_value = "checked:%s" % current_profile
+    widget_check_key = "fentastic.widget_configs_checked_v10"
+    if missing_xml or version_changed or profile_changed:
+        from modules.cpath_maker import remake_all_cpaths
+
+        remake_all_cpaths(silent=True, inherit_menu_order=not profile_changed)
+        window.setProperty(submenu_check_key, submenu_check_value)
+        window.setProperty(widget_check_key, submenu_check_value)
+    else:
+        from modules.main_menu_order import restore_saved_main_menu_order
+
+        # Also migrate profiles that install the helper without a skin update.
+        repaired = restore_saved_main_menu_order()
+        if window.getProperty(submenu_check_key) != submenu_check_value:
+            from modules.cpath_maker import repair_generated_menu_includes
+
+            repaired = repair_generated_menu_includes() or repaired
+            window.setProperty(submenu_check_key, submenu_check_value)
+        if window.getProperty(widget_check_key) != submenu_check_value:
+            from modules.widget_configs import repair_native_widget_includes
+
+            repaired = repair_native_widget_includes() or repaired
+            window.setProperty(widget_check_key, submenu_check_value)
+        if repaired:
+            executebuiltin("ReloadSkin()", True)
     if version_changed:
         executebuiltin("Skin.SetString(installed_version,%s)" % current_version)
-        apply_saved_color(reload_skin=False) # Restore current colour scheme
-        #enable_home_menu_toggles() # Enable menus
-        remake_all_cpaths(silent=True) # Remake menus/widgets
+    if saved_profile != current_profile:
+        set_current_profile(skin_id, current_profile)
+    from modules.cpath_maker import starting_widgets, enabled_widget_sections
+    state = window.getProperty("fentastic.starting_widgets")
+    previous = window.getProperty("fentastic.starting_widgets.sections")
+    if state != "running" and (state != "finished" or previous != ",".join(enabled_widget_sections())):
+        starting_widgets(only_new=True)
 
 
 def set_current_profile(skin_id, current_profile):
@@ -105,7 +158,7 @@ def check_for_profile_change(skin_id):
     try:
         with open(PROFILE_PATH, "r") as f:
             saved_profile = json.load(f)
-    except FileNotFoundError:
+    except (OSError, ValueError):
         saved_profile = None
     if not saved_profile:
         set_current_profile(skin_id, current_profile)
@@ -116,4 +169,4 @@ def check_for_profile_change(skin_id):
 
     set_current_profile(skin_id, current_profile)
     sleep(200)
-    remake_all_cpaths(silent=True)
+    remake_all_cpaths(silent=True, inherit_menu_order=False)

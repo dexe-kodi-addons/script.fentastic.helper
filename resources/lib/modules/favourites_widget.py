@@ -80,6 +80,11 @@ def plugin_routing():
 	params = dict(parse_qsl(sys.argv[2].lstrip("?"), keep_blank_values=True))
 	mode = params.get("mode", "favourites_widget")
 
+	if mode == "confluence_addons":
+		from modules.confluence_addons import list_addons
+		list_addons(handle, params.get("source", ""))
+		return
+
 	if mode == "run_favourite":
 		_run_favourite(params.get("index"))
 		xbmcplugin.endOfDirectory(handle, succeeded=True, cacheToDisc=False)

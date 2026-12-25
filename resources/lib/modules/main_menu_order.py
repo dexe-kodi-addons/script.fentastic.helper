@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 import os
 import re
+import tempfile
+import xml.etree.ElementTree as ET
 
 import xbmc
 import xbmcgui
+from modules.management_dialog import select_management, SAVE, CANCEL, MOVE_OPTIONS
 import xbmcvfs
+from modules.item_visibility import status_label, toggle_label
 
 
 MENU_ITEMS = {
@@ -29,6 +33,14 @@ MENU_ITEMS = {
 	"FENtasticMainMenuWeather": ("Weather", "!Skin.HasSetting(HomeMenuNoWeatherButton)"),
 }
 
+# Reuse the same visibility settings as the skin, rather than introducing
+# a second state that would disagree with the section toggles.
+MENU_VISIBILITY_SETTINGS = {
+    item: match.group(1) for item, (_, condition) in MENU_ITEMS.items()
+    for match in [re.search(r"!Skin.HasSetting\(([^)]+)\)", condition)] if match
+}
+
+
 DEFAULT_MENU_ORDER = (
 	"FENtasticMainMenuMovies",
 	"FENtasticMainMenuTVShows",
@@ -51,9 +63,10 @@ DEFAULT_MENU_ORDER = (
 	"FENtasticMainMenuWeather",
 )
 
+ORDER_SETTING = "fentastic.mainmenu.order"
+
 MENU_BLOCK_RE = re.compile(r'(?P<indent>^[\t ]*)<include name="FENtasticMainMenuItems">\s*(?P<content>.*?)\s*</include>', re.MULTILINE | re.DOTALL,)
 INCLUDE_RE = re.compile(r'<include content="([^"]+)"/>')
-LABEL_RE = re.compile(r"<label>(.*?)</label>", re.IGNORECASE | re.DOTALL)
 
 CONFIGURABLE_MENU_TYPES = (
 	("Movies", "movie", "FENtasticMainMenuMovies"),
@@ -96,7 +109,27 @@ def _read_order(text):
 	return [item for item in order if item in MENU_ITEMS]
 
 
-def _write_order(path, text, order):
+def normalize_order(order):
+	"""Retain known items once, then append any newly introduced menu items."""
+	result = []
+	for item in order:
+		if item in MENU_ITEMS and item not in result:
+			result.append(item)
+	return result + [item for item in DEFAULT_MENU_ORDER if item not in result]
+
+
+def order_from_xml(text):
+	order = _read_order(text)
+	if not order:
+		raise ValueError("Main menu order file is empty")
+	return normalize_order(order)
+
+
+def serialize_order(order):
+	return "|".join(normalize_order(order))
+
+
+def render_order(text, order):
 	match = _menu_block(text)
 	indent = match.group("indent")
 	item_indent = indent + "\t"
@@ -104,9 +137,48 @@ def _write_order(path, text, order):
 	lines.extend('%s<include content="%s"/>' % (item_indent, item) for item in order)
 	lines.append('%s</include>' % indent)
 	replacement = "\n".join(lines)
-	updated = text[:match.start()] + replacement + text[match.end():]
-	with xbmcvfs.File(path, "w") as menu_file:
-		menu_file.write(updated)
+	return text[:match.start()] + replacement + text[match.end():]
+
+
+def _write_order(path, text, order):
+	updated = render_order(text, order)
+	ET.fromstring(updated)
+	fd, staged = tempfile.mkstemp(prefix=".fentastic-menu-", suffix=".tmp",
+	                             dir=os.path.dirname(path))
+	try:
+		with os.fdopen(fd, "w", encoding="utf-8") as menu_file:
+			menu_file.write(updated)
+		os.replace(staged, path)
+	finally:
+		if os.path.exists(staged):
+			os.unlink(staged)
+
+
+def _persist_order(order):
+	xbmc.executebuiltin("Skin.SetString(%s,%s)" % (ORDER_SETTING, serialize_order(order)), True)
+
+
+def restore_saved_main_menu_order(inherit_current=True):
+	"""Reapply the profile's order to a newly installed or rebuilt skin XML."""
+	path = _menu_file()
+	try:
+		with xbmcvfs.File(path) as menu_file:
+			text = menu_file.read()
+		current = _read_order(text)
+		saved = xbmc.getInfoLabel("Skin.String(%s)" % ORDER_SETTING)
+		# Migrate existing installs from their XML. A new profile must not
+		# inherit the previous profile's generated menu order.
+		known = [item for item in saved.split("|") if item in MENU_ITEMS]
+		order = normalize_order(known or (current if inherit_current else DEFAULT_MENU_ORDER))
+		changed = current != order
+		if changed:
+			_write_order(path, text, order)
+		if saved != serialize_order(order):
+			_persist_order(order)
+		return changed
+	except Exception as exc:
+		xbmc.log("FENtastic Helper: Unable to restore main menu order: %s" % exc, xbmc.LOGERROR)
+		return False
 
 
 def _has_configured_menu_item(item):
@@ -145,11 +217,10 @@ def _get_menu_label(item):
 		xbmc.log("FENtastic Helper: Unable to read label from %s: %s" % (filename, exc), xbmc.LOGWARNING)
 		return MENU_ITEMS[item][0]
 
-	match = LABEL_RE.search(text)
-	if not match:
+	try:
+		label = (ET.fromstring(text).findtext(".//item/label") or "").strip()
+	except ET.ParseError:
 		return MENU_ITEMS[item][0]
-
-	label = match.group(1).strip()
 	if not label or label.lower() == "empty":
 		return MENU_ITEMS[item][0]
 
@@ -170,10 +241,9 @@ def get_eligible_configurable_menu_types():
 		menu_order = [item for label, media_type, item in CONFIGURABLE_MENU_TYPES]
 
 	return [
-		(_get_menu_label(item), configurable_types[item])
+		(status_label(_get_menu_label(item), not xbmc.getCondVisibility(MENU_ITEMS[item][1])), configurable_types[item])
 		for item in menu_order
 		if item in configurable_types
-		and xbmc.getCondVisibility(MENU_ITEMS[item][1])
 		and _has_configured_menu_item(item)
 	]
 
@@ -196,10 +266,14 @@ def _move(order, index, direction):
 	return target
 
 
-def _save_and_reload(dialog, path, text, full_order, enabled_order):
+def _save_and_reload(dialog, path, text, full_order, enabled_order, visibility_changes=None):
 	try:
 		updated_order = _merge_enabled_order(full_order, enabled_order)
 		_write_order(path, text, updated_order)
+		_persist_order(updated_order)
+		for item, disabled in (visibility_changes or {}).items():
+			setting = MENU_VISIBILITY_SETTINGS[item]
+			xbmc.executebuiltin(("Skin.SetBool(%s)" if disabled else "Skin.Reset(%s)") % setting, True)
 	except Exception as exc:
 		xbmc.log("FENtastic Helper: Unable to save main menu order: %s" % exc, xbmc.LOGERROR)
 		dialog.ok("FENtastic", "Unable to save the main menu order.")
@@ -219,30 +293,50 @@ def manage_main_menu_order():
 		dialog.ok("FENtastic", "Unable to read the main menu order file.")
 		return
 
-	if len(full_order) != len(MENU_ITEMS):
+	if len(full_order) != len(MENU_ITEMS) or len(set(full_order)) != len(MENU_ITEMS):
 		dialog.ok("FENtastic", "The main menu order file is incomplete.")
 		return
 
-	enabled_order = _enabled_order(full_order)
+	enabled = set(_enabled_order(full_order))
+	enabled_order = [item for item in full_order if item in enabled or
+	                 (item in MENU_VISIBILITY_SETTINGS and _has_configured_menu_item(item)
+	                  and (item != "FENtasticMainMenuGames" or xbmc.getCondVisibility("System.GetBool(gamesgeneral.enable)")))]
 	if not enabled_order:
-		dialog.ok("FENtastic", "No main menu items are currently enabled.")
+		dialog.ok("FENtastic", "No main menu items are available.")
 		return
 
 	original_enabled_order = list(enabled_order)
+	original_disabled = {item: xbmc.getCondVisibility("Skin.HasSetting(%s)" % MENU_VISIBILITY_SETTINGS[item])
+	                     for item in enabled_order if item in MENU_VISIBILITY_SETTINGS}
+	disabled = dict(original_disabled)
 	selected = 0
 	while True:
-		labels = ["%d. %s" % (index + 1, _get_menu_label(item)) for index, item in enumerate(enabled_order)]
-		selected = dialog.select("Manage main menu order", labels, preselect=selected)
-		if selected < 0:
-			if enabled_order != original_enabled_order:
-				_save_and_reload(dialog, path, text, full_order, enabled_order)
+		labels = ["Menu Item %d : %s" % (index + 1, status_label(_get_menu_label(item), disabled.get(item))) for index, item in enumerate(enabled_order)]
+		selected = select_management("Manage main menu order", labels, preselect=selected)
+		if selected == CANCEL:
+			return
+		if selected == SAVE:
+			changes = {item: value for item, value in disabled.items() if value != original_disabled[item]}
+			if enabled_order != original_enabled_order or changes:
+				_save_and_reload(dialog, path, text, full_order, enabled_order, changes)
 			return
 
-		action = dialog.select(_get_menu_label(enabled_order[selected]), ["Move up", "Move down"])
+		item = enabled_order[selected]
+		options = list(MOVE_OPTIONS)
+		if item in disabled:
+			options.append(toggle_label(disabled[item]))
+		action = dialog.select("Main menu item options", options)
+		if action == 4 and item in disabled:
+			disabled[item] = not disabled[item]
 		if action == 0:
 			selected = _move(enabled_order, selected, -1)
 		elif action == 1:
 			selected = _move(enabled_order, selected, 1)
+		elif action in (2, 3):
+			target = 0 if action == 2 else len(enabled_order) - 1
+			if selected != target:
+				enabled_order.insert(target, enabled_order.pop(selected))
+				selected = target
 
 def reset_main_menu_order(reload_skin=False):
 	path = _menu_file()
@@ -253,6 +347,7 @@ def reset_main_menu_order(reload_skin=False):
 		if len(current_order) != len(DEFAULT_MENU_ORDER):
 			raise ValueError("Main menu order file is incomplete")
 		_write_order(path, text, DEFAULT_MENU_ORDER)
+		_persist_order(DEFAULT_MENU_ORDER)
 	except Exception as exc:
 		xbmc.log("FENtastic Helper: Unable to reset main menu order: %s" % exc, xbmc.LOGERROR)
 		return False
