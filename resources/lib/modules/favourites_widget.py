@@ -80,6 +80,37 @@ def plugin_routing():
 	params = dict(parse_qsl(sys.argv[2].lstrip("?"), keep_blank_values=True))
 	mode = params.get("mode", "favourites_widget")
 
+	if mode in (
+		"fenlight_search_collections", "fenlight_search_keywords", "fenlight_search_trakt_lists",
+		"gears_search_collections", "gears_search_keywords", "gears_search_trakt_lists",
+	):
+		from modules.fenlight_search import list_search
+		return list_search(handle, params)
+
+	if mode in ("pov_search_anime", "pov_search_keywords"):
+		from modules.pov_search import list_search
+		return list_search(handle, params)
+
+	if mode in ("tmdbhelper_search_anime", "tmdbhelper_search_tv_keywords"):
+		from modules.tmdbhelper_search import list_search
+		return list_search(handle, params)
+
+	if mode.startswith("seren_search_"):
+		from modules.seren_search import list_search
+		return list_search(handle, params)
+
+	if mode.startswith("prism_search_"):
+		from modules.prism_search import list_search
+		return list_search(handle, params)
+
+	if mode == "umbrella_search_keywords":
+		from modules.umbrella_search import list_search
+		return list_search(handle, params)
+
+	if mode == "redlight_search_trakt_lists":
+		from modules.redlight_search import list_search
+		return list_search(handle, params)
+
 	if mode == "confluence_addons":
 		from modules.confluence_addons import list_addons
 		list_addons(handle, params.get("source", ""))

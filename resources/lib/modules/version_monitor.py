@@ -92,6 +92,8 @@ def _check_for_update():
     current_version = skin_addon.getAddonInfo("version")
     stored_version = xbmc.getInfoLabel("Skin.String(installed_version)")
 
+    from modules.menu_icons import migrate_live_icon_settings
+    icons_migrated = migrate_live_icon_settings()
     missing_xml = generated_xml_missing()
     version_changed = stored_version != current_version
 
@@ -106,7 +108,7 @@ def _check_for_update():
     except (OSError, ValueError):
         saved_profile = None
     profile_changed = bool(saved_profile and saved_profile != current_profile)
-    submenu_check_key = "fentastic.menu_includes_checked_v1"
+    submenu_check_key = "fentastic.menu_includes_checked_v4"
     submenu_check_value = "checked:%s" % current_profile
     widget_check_key = "fentastic.widget_configs_checked_v10"
     if missing_xml or version_changed or profile_changed:
@@ -119,12 +121,17 @@ def _check_for_update():
         from modules.main_menu_order import restore_saved_main_menu_order
 
         # Also migrate profiles that install the helper without a skin update.
-        repaired = restore_saved_main_menu_order()
-        if window.getProperty(submenu_check_key) != submenu_check_value:
+        repaired = restore_saved_main_menu_order() or icons_migrated
+        if icons_migrated or window.getProperty(submenu_check_key) != submenu_check_value:
             from modules.cpath_maker import repair_generated_menu_includes
 
             repaired = repair_generated_menu_includes() or repaired
             window.setProperty(submenu_check_key, submenu_check_value)
+        else:
+            # Native radio artwork is a literal filename. Detect stale XML
+            # after profile/preset changes or manual setting edits.
+            from modules.cpath_maker import repair_topbar_custom_menu_include
+            repaired = repair_topbar_custom_menu_include() or repaired
         if window.getProperty(widget_check_key) != submenu_check_value:
             from modules.widget_configs import repair_native_widget_includes
 

@@ -1,0 +1,32 @@
+# Kodi Media Center language file
+msgid ""
+msgstr ""
+"Project-Id-Version: FENtastic Plus Helper\n"
+"Language: hi_in\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Trakt Search"
+msgstr "Trakt खोज"
+
+msgctxt "#32001"
+msgid "Trakt Client ID"
+msgstr "Trakt क्लाइंट ID"
+
+msgctxt "#32002"
+msgid "Enter your own Trakt API application Client ID (not the Client Secret or access token). This enables updated Red Light list searches in FENtastic Plus. Leave blank to use Red Light's native search."
+msgstr "अपने Trakt API ऐप्लिकेशन की क्लाइंट ID दर्ज करें (क्लाइंट सीक्रेट या एक्सेस टोकन नहीं)। इससे FENtastic Plus में Red Light की अपडेट की गई सूची खोज सक्षम होती है। Red Light की अंतर्निहित खोज के लिए खाली छोड़ें।"
+
+msgctxt "#32003"
+msgid "TMDb Search"
+msgstr "TMDb खोज"
+
+msgctxt "#32004"
+msgid "TMDb API Key"
+msgstr "TMDb API कुंजी"
+
+msgctxt "#32005"
+msgid "Enter your own TMDb API key for Umbrella keyword search and TMDb Helper anime search. If a personal API key is already configured in Umbrella, its keyword search can use that instead. TMDb Helper anime search uses this helper setting. Seren Collections, Anime and Keywords also use this field unless a personal TMDb key is already configured in Seren. Prism Collections and Keywords also use this field unless a personal TMDb key is already configured in Prism. Other search widgets do not require this key."
+msgstr "Umbrella के कीवर्ड और TMDb Helper के ऐनिमे की खोज के लिए अपनी TMDb API कुंजी दर्ज करें। Umbrella अपनी कॉन्फ़िगर की गई कुंजी इस्तेमाल कर सकता है; TMDb Helper इस सेटिंग का उपयोग करता है। Seren के संग्रह, ऐनिमे और कीवर्ड तथा Prism के संग्रह और कीवर्ड अपनी कुंजी न होने पर इसी कुंजी का उपयोग करते हैं। अन्य खोज विजेटों को इसकी आवश्यकता नहीं है।"

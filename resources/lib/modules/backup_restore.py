@@ -6,6 +6,7 @@ import sqlite3
 import zipfile
 import tempfile
 import json
+import uuid
 from contextlib import closing
 import xml.etree.ElementTree as ET
 
@@ -16,12 +17,12 @@ addon = xbmcaddon.Addon(addon_id)
 addon_info = addon.getAddonInfo
 addon_path = translatePath(addon_info('path'))
 addon_data = translatePath('special://profile/addon_data/')
-addon_icon = translatePath('special://home/addons/script.fentastic.helper/resources/icon.png')
+addon_icon = os.path.join(addon_path, 'resources', 'icon.png')
 
 #Skin Backup/Restore Variables
 db_dst_dir = xbmcvfs.translatePath("special://profile/addon_data/script.fentastic.helper/")
 home = translatePath('special://home/')
-user_path = os.path.join(home, 'userdata/')
+user_path = translatePath('special://profile/')
 data_path = os.path.join(user_path, 'addon_data/')
 skin_path = translatePath('special://skin/')
 skin = ET.parse(os.path.join(skin_path, 'addon.xml'))
@@ -79,6 +80,9 @@ gears_tk_db = os.path.join(skin_path, 'resources/pre_configs/The_Gears_Trakt/dat
 tmdbh_cfg = os.path.join(skin_path, 'resources/pre_configs/TMDbH/menus_widgets/')
 tmdbh_db = os.path.join(skin_path, 'resources/pre_configs/TMDbH/database/')
 
+tmdbh_standard_cfg = os.path.join(skin_path, 'resources/pre_configs/TMDbH_Standard/menus_widgets/')
+tmdbh_standard_db = os.path.join(skin_path, 'resources/pre_configs/TMDbH_Standard/database/')
+
 
 # Only these files are user configuration, not installed skin definitions.
 _CONFIG_SECTIONS = ("movies", "tvshows") + tuple("custom%d" % i for i in range(1, 7))
@@ -90,9 +94,23 @@ GENERATED_CONFIG_XMLS = frozenset(
     + ["script-fentastic-topbar_custom_menu.xml", "script-fentastic-search_history.xml"]
 )
 CONFIG_XML_NAMES = {name.lower(): name for name in GENERATED_CONFIG_XMLS | {"Includes_MainMenu.xml"}}
-# Versions affected by the old broad filename filter may have archived this
-# static dialog. Accept those backups, but ignore that member entirely.
-LEGACY_STATIC_XMLS = frozenset({"script-fentastic-management.xml"})
+# Older backups made with a broad filename filter may contain static dialogs.
+# Ignore them on restore; only generated configuration XML is ever installed.
+LEGACY_STATIC_XMLS = frozenset({
+    "script-fentastic-management.xml",
+    "script-fentastic-backup-dialog.xml",
+    "script-fentastic-backup-dialog-short.xml",
+    "script-fentastic-backup-dialog-medium.xml",
+    "script-fentastic-backup-dialog-standard.xml",
+    "script-fentastic-backup-dialog-wide.xml",
+    "script-fentastic-backup-dialog-list.xml",
+    "script-fentastic-backup-dialog-tall.xml",
+    "script-fentastic-backup-report.xml",
+    "script-fentastic-backup-requirements-small.xml",
+    "script-fentastic-backup-requirements.xml",
+    "script-fentastic-backup-requirements-tall.xml",
+    "script-fentastic-backup-requirements-report.xml",
+})
 
 
 def config_xml_name(name):
@@ -124,13 +142,90 @@ def ensure_dir(path):
     if not xbmcvfs.exists(path):
         xbmcvfs.mkdirs(path)
 
-#Copy file
-def copy_file(src, dst):
+# Validate the staged contents, never the destination after it has been replaced.
+_XML_ROOTS = {gui_file: "settings", fav_file: "favourites",
+              advanced_file: "advancedsettings"}
+
+
+def _validate_settings_xml(path, filename):
+    expected = _XML_ROOTS.get(filename.lower())
+    if expected is None:
+        return
+    root = ET.parse(path).getroot()
+    # Older GUI settings may contain a nested settings element.
+    if (filename.lower() == gui_file and root.tag.lower() == "guisettings"
+            and root.find("settings") is not None):
+        return
+    if root.tag.lower() != expected:
+        raise ValueError("Invalid %s: expected <%s>." % (filename, expected))
+
+
+def _same_file(src, dst):
+    src, dst = translatePath(src), translatePath(dst)
+    if "://" in src or "://" in dst:
+        return src == dst
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        return True
     try:
-        ensure_dir(os.path.dirname(dst))
-        xbmcvfs.copy(src, dst)
-    except Exception as e:
-        dialog.notification("Backup Error", str(e), xbmcgui.NOTIFICATION_ERROR, 3000)
+        return os.path.samefile(src, dst)
+    except OSError:
+        return False
+
+
+def copy_file(src, dst, *, validate_xml=False, validate_zip=False):
+    """Stage a complete copy before publishing it; raise on any copy failure.
+
+    Local destinations use atomic replacement. Network/VFS destinations use
+    separate staged and recovery names, never deleting the old copy first.
+    """
+    src, dst = translatePath(src), translatePath(dst)
+    if _same_file(src, dst):
+        raise ValueError("Source and destination are the same file.")
+    ensure_dir(os.path.dirname(dst))
+    remote = "://" in dst
+    with tempfile.TemporaryDirectory(prefix=".fentastic-copy-",
+                                     dir=None if remote else os.path.dirname(dst)) as temp:
+        staged = os.path.join(temp, "payload")
+        if not xbmcvfs.copy(src, staged) or not os.path.isfile(staged):
+            raise OSError("Unable to copy source file.")
+        if validate_xml:
+            _validate_settings_xml(staged, os.path.basename(dst))
+        if validate_zip:
+            with zipfile.ZipFile(staged) as archive:
+                if archive.testzip() is not None:
+                    raise ValueError("Copied ZIP failed integrity check.")
+        if not remote:
+            if os.path.islink(dst):
+                raise OSError("Destination is a symbolic link.")
+            os.replace(staged, dst)
+        else:
+            token = uuid.uuid4().hex
+            pending = dst + ".fentastic-" + token + ".tmp"
+            recovery = dst + ".fentastic-" + token + ".bak"
+            moved_original = False
+            published = False
+            try:
+                if not xbmcvfs.copy(staged, pending) or not xbmcvfs.exists(pending):
+                    raise OSError("Unable to stage file at destination.")
+                if xbmcvfs.exists(dst):
+                    if not xbmcvfs.rename(dst, recovery):
+                        raise OSError("Unable to preserve the existing destination.")
+                    moved_original = True
+                if not xbmcvfs.rename(pending, dst):
+                    raise OSError("Unable to publish staged file.")
+                published = True
+            except Exception as exc:
+                if moved_original:
+                    if xbmcvfs.exists(dst) or not xbmcvfs.rename(recovery, dst):
+                        raise OSError("Copy failed. Original preserved at: %s" % recovery) from exc
+                raise
+            finally:
+                if xbmcvfs.exists(pending):
+                    xbmcvfs.delete(pending)
+                if published and moved_original and not xbmcvfs.delete(recovery):
+                    xbmc.log("FENtastic Plus: previous backup retained at %s" % recovery, xbmc.LOGWARNING)
+    return True
+
 
 # Check if an addon is installed
 def addon_installed(addon_id):
@@ -291,13 +386,24 @@ def apply_pre_config(cfg_src, db_src, search_provider):
     enable_pre_config_home_menu_toggles()
     xbmc.executebuiltin(f'Skin.SetString(current_search_provider,"{search_provider}")')
     _persist_order(order)
+    for section in ("movie", "tvshow", "custom1", "custom2", "custom3", "custom4", "custom5", "custom6"):
+        submenu = ET.parse(os.path.join(dst_cfg, "script-fentastic-submenu_%s.xml" % section))
+        enabled = any(item.findtext("visible") != "false" for item in submenu.findall(".//item"))
+        xbmc.executebuiltin(("Skin.SetBool(%s)" if enabled else "Skin.Reset(%s)") % ("FENtastic.Submenu." + section))
     write_pre_config_main_menu_icons(dst_cfg)
 
 
 # -------------------------------------------------
 # BACKUP HELPERS
 # -------------------------------------------------
+def _backup_dialog():
+    # Keep backup-specific layouts out of the shared preset import path.
+    from modules.backup_dialogs import BackupDialogs
+    return BackupDialogs(dialog)
+
+
 def choose_backup_directory():
+    dialog = _backup_dialog()
     path = xbmcgui.Dialog().browseSingle(3, "Choose Backup Directory", "")
 
     if not path:
@@ -320,88 +426,87 @@ def get_backup_subdir(folder_name):
     return path
 
 def backup_file(src, dst, backup_name):
+    dialog = _backup_dialog()
     if not xbmcvfs.exists(src):
         xbmcgui.Dialog().notification("FENtastic Plus", "No %s file found." % backup_name, addon_icon, 3000)
         return False
-
-    if xbmcvfs.exists(dst):
-        if not xbmcgui.Dialog().yesno("FENtastic Plus", "A %s backup already exists.\n\nDo you want to overwrite it?" % backup_name):
-            return False
-
-        if not xbmcvfs.delete(dst):
-            xbmc.log("Failed to delete existing %s backup: %s" % (backup_name, dst), xbmc.LOGERROR)
-            xbmcgui.Dialog().notification("FENtastic Plus", "Failed to overwrite existing backup.", addon_icon, 3000)
-            return False
-
-    if not xbmcvfs.copy(src, dst):
-        xbmc.log("Failed to backup %s from %s to %s" % (backup_name, src, dst), xbmc.LOGERROR)
-        xbmcgui.Dialog().notification("FENtastic Plus", "Backup Failed", addon_icon, 3000)
+    if _same_file(src, dst):
+        dialog.ok("Backup", "This file is already the backup.")
         return False
-
+    if xbmcvfs.exists(dst) and not dialog.yesno(
+            "FENtastic Plus", "A %s backup already exists.\n\nDo you want to overwrite it?" % backup_name):
+        return False
+    try:
+        copy_file(src, dst, validate_xml=True)
+    except Exception as exc:
+        xbmc.log("Failed to backup %s: %s" % (backup_name, exc), xbmc.LOGERROR)
+        dialog.ok("Backup Failed", str(exc))
+        return False
     xbmcgui.Dialog().notification("FENtastic Plus", "Backup Complete", addon_icon, 3000)
     return True
 
+
 def restore_file(src, dst, backup_name):
+    dialog = _backup_dialog()
     if not xbmcvfs.exists(src):
         xbmcgui.Dialog().notification("FENtastic Plus", "No %s backup found." % backup_name, addon_icon, 3000)
         return False
-
-    if not xbmcgui.Dialog().yesno("FENtastic Plus", "Are you sure?"):
+    if not dialog.yesno("FENtastic Plus", "Are you sure?"):
         return False
-
-    if xbmcvfs.exists(dst):
-        if not xbmcvfs.delete(dst):
-            xbmc.log("Failed to delete existing %s file: %s" % (backup_name, dst), xbmc.LOGERROR)
-            xbmcgui.Dialog().notification("FENtastic Plus", "Restore Failed", addon_icon, 3000)
-            return False
-
-    if not xbmcvfs.copy(src, dst):
-        xbmc.log("Failed to restore %s from %s to %s" % (backup_name, src, dst), xbmc.LOGERROR)
-        xbmcgui.Dialog().notification("FENtastic Plus", "Restore Failed", addon_icon, 3000)
+    try:
+        copy_file(src, dst, validate_xml=True)
+    except Exception as exc:
+        xbmc.log("Failed to restore %s: %s" % (backup_name, exc), xbmc.LOGERROR)
+        dialog.ok("Restore Failed", str(exc))
         return False
-
     return True
 
+
 def import_backup(folder_name, file_name, backup_name):
+    dialog = _backup_dialog()
     src = dialog.browseSingle(1, "Select %s" % backup_name, "")
     if not src:
         return
-
     dst = os.path.join(get_backup_subdir(folder_name), file_name)
-
-    if os.path.exists(dst):
-        if not dialog.yesno("FENtastic Plus", "A %s backup already exists.\n\nOverwrite it?" % backup_name):
-            return
-
-        xbmcvfs.delete(dst)
-
-    copy_file(src, dst)
-
+    if _same_file(src, dst):
+        dialog.ok("Import Backup", "This file is already the backup.")
+        return
+    if xbmcvfs.exists(dst) and not dialog.yesno(
+            "FENtastic Plus", "A %s backup already exists.\n\nOverwrite it?" % backup_name):
+        return
+    try:
+        copy_file(src, dst, validate_xml=True)
+    except Exception as exc:
+        dialog.ok("Import Failed", str(exc))
+        return
     if dialog.yesno("FENtastic Plus", "%s imported successfully.\n\nRestore it now?" % backup_name):
         if folder_name == "gui_bkup":
             restore_gui()
         else:
             restore_favs()
-            
-def export_backup(folder_name, backup_name):
-    backup_dir = get_backup_subdir(folder_name)
 
-    files = xbmcvfs.listdir(backup_dir)[1]
-    if not files:
+
+def export_backup(folder_name, backup_name):
+    dialog = _backup_dialog()
+    file_name = {"gui_bkup": gui_file, "favs_bkup": fav_file,
+                 "advanced_bkup": advanced_file}.get(folder_name)
+    backup_dir = get_backup_subdir(folder_name)
+    src = os.path.join(backup_dir, file_name) if file_name else None
+    if not src or not xbmcvfs.exists(src):
         dialog.ok("Export Error", "No %s backup found." % backup_name)
         return
-
-    backup_file = files[0]
-    src = os.path.join(backup_dir, backup_file)
-
     dest_dir = dialog.browseSingle(3, "Choose Export Location", "")
     if not dest_dir:
         return
-
-    dst = os.path.join(dest_dir, backup_file)
-
-    copy_file(src, dst)
-
+    dst = os.path.join(dest_dir, file_name)
+    if _same_file(src, dst):
+        dialog.ok("Export Backup", "The backup is already in this location.")
+        return
+    try:
+        copy_file(src, dst, validate_xml=True)
+    except Exception as exc:
+        dialog.ok("Export Failed", str(exc))
+        return
     dialog.notification("FENtastic Plus", "%s exported." % backup_name, addon_icon, 3000)
 
 
@@ -410,7 +515,8 @@ def export_backup(folder_name, backup_name):
 # -------------------------------------------------
 # Backup GUI settings
 def backup_gui():
-    if not xbmcgui.Dialog().yesno("FENtastic Plus", "Are you sure?"):
+    dialog = _backup_dialog()
+    if not dialog.yesno("FENtastic Plus", "Are you sure?"):
         return
 
     src = os.path.join(user_path, gui_file)
@@ -420,6 +526,7 @@ def backup_gui():
 
 # Restore GUI settings
 def restore_gui(gui_save=None):
+    dialog = _backup_dialog()
     if gui_save is None:
         gui_save = get_backup_subdir("gui_bkup")
 
@@ -430,12 +537,13 @@ def restore_gui(gui_save=None):
         return
     
     xbmcgui.Dialog().notification("FENtastic Plus", "Restore Complete", addon_icon, 3000)
-    xbmcgui.Dialog().ok("FENtastic Plus", "To save changes you now need to force close Kodi.\n\nPress OK to force close Kodi.")
+    dialog.ok("FENtastic Plus", "To save changes you now need to force close Kodi.\n\nPress OK to force close Kodi.")
     os._exit(1)
 
 # Backup Favourites
 def backup_favs():
-    if not xbmcgui.Dialog().yesno("FENtastic Plus", "Are you sure?"):
+    dialog = _backup_dialog()
+    if not dialog.yesno("FENtastic Plus", "Are you sure?"):
         return
 
     src = os.path.join(user_path, fav_file)
@@ -445,6 +553,7 @@ def backup_favs():
 
 # Restore Favourites
 def restore_favs():
+    dialog = _backup_dialog()
     src = os.path.join(get_backup_subdir("favs_bkup"), fav_file)
     dst = os.path.join(user_path, fav_file)
 
@@ -452,12 +561,13 @@ def restore_favs():
         return
 
     xbmcgui.Dialog().notification("FENtastic Plus", "Restore Complete", addon_icon, 3000)
-    xbmcgui.Dialog().ok("FENtastic Plus", "To save changes you now need to force close Kodi.\n\nPress OK to force close Kodi.")
+    dialog.ok("FENtastic Plus", "To save changes you now need to force close Kodi.\n\nPress OK to force close Kodi.")
     os._exit(1)
 
 # Advanced settings backup / restore
 # Kodi reads advancedsettings.xml at startup, so a restart is required.
 def backup_advanced():
+    dialog = _backup_dialog()
     if not dialog.yesno("FENtastic Plus", "Backup Kodi advancedsettings.xml?"):
         return
 
@@ -466,24 +576,15 @@ def backup_advanced():
     if not xbmcvfs.exists(src):
         dialog.notification("FENtastic Plus", "No advancedsettings.xml file found.", addon_icon, 3000)
         return
-    try:
-        ET.parse(src)
-    except Exception as exc:
-        dialog.ok("Backup Failed", "Invalid advancedsettings.xml:[CR]%s" % exc)
-        return
     backup_file(src, dst, "advanced settings")
 
 
 def restore_advanced():
+    dialog = _backup_dialog()
     src = os.path.join(get_backup_subdir("advanced_bkup"), advanced_file)
     dst = translatePath("special://profile/advancedsettings.xml")
     if not xbmcvfs.exists(src):
         dialog.notification("FENtastic Plus", "No advanced settings backup found.", addon_icon, 3000)
-        return
-    try:
-        ET.parse(src)
-    except Exception as exc:
-        dialog.ok("Restore Failed", "Backup is not valid XML:[CR]%s" % exc)
         return
     if not dialog.yesno(
         "Restore Advanced Settings",
@@ -496,7 +597,7 @@ def restore_advanced():
         return
 
     try:
-        _apply_restore_plan([(src, dst)])
+        copy_file(src, dst, validate_xml=True)
     except Exception as exc:
         xbmc.log("FENtastic Plus: advanced settings restore failed: %s" % exc, xbmc.LOGERROR)
         dialog.ok("Restore Failed", "Could not restore advanced settings:[CR]%s" % exc)
@@ -507,16 +608,12 @@ def restore_advanced():
 
 
 def import_advanced():
+    dialog = _backup_dialog()
     src = dialog.browseSingle(1, "Select advancedsettings.xml", "", ".xml")
     if not src:
         return
-    try:
-        ET.parse(src)
-    except Exception as exc:
-        dialog.ok("Import Failed", "Selected file is not valid XML:[CR]%s" % exc)
-        return
     dst = os.path.join(get_backup_subdir("advanced_bkup"), advanced_file)
-    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+    if _same_file(src, dst):
         dialog.ok("Import Backup", "This file is already the advanced settings backup.")
         return
     if not backup_file(src, dst, "advanced settings"):
@@ -540,13 +637,36 @@ def restore_skin(skin_save):
         return
 
     skin_data = os.path.join(data_path, skin_id)
-    base_path = translatePath("special://home/addons/skin.fentastic/")
-    src = os.path.join(base_path, "resources", "default_colors", "fentastic_plus", "defaults.xml")
-    dst = os.path.join(base_path, "colors", "defaults.xml")
 
     try:
-        shutil.copytree(skin_save, skin_data, dirs_exist_ok=True)
-        copy_file(src, dst)
+        with tempfile.TemporaryDirectory(prefix="fentastic_skin_reset_") as temp:
+            staged_settings = os.path.join(temp, "settings.xml")
+            tree = ET.parse(os.path.join(skin_save, "settings.xml"))
+            if tree.getroot().tag != "settings":
+                raise ValueError("Invalid default skin settings")
+            color_key = next((node for node in tree.getroot().iter("setting")
+                              if node.get("id", "").casefold() == "currentskincolor"), None)
+            if color_key is None:
+                color_key = ET.SubElement(tree.getroot(), "setting", {"id": "CurrentSkinColor", "type": "string"})
+            color_key.text = "FENtastic Plus"
+            tree.write(staged_settings, encoding="utf-8", xml_declaration=True)
+            color_filename = "FENtastic Plus.xml"
+            ET.parse(os.path.join(skin_path, "colors", color_filename))
+            gui_dst = os.path.join(user_path, gui_file)
+            staged_gui = os.path.join(temp, gui_file)
+            shutil.copy2(gui_dst, staged_gui)
+            _validate_settings_xml(staged_gui, gui_file)
+            write_restored_skin_color(staged_gui, color_filename)
+            plan = [(staged_settings, os.path.join(skin_data, "settings.xml")),
+                    (staged_gui, gui_dst)]
+            # Preserve support for other bundled default files without altering installed assets.
+            for folder, _, files in os.walk(skin_save):
+                for filename in files:
+                    src = os.path.join(folder, filename)
+                    relative = os.path.relpath(src, skin_save)
+                    if relative != "settings.xml":
+                        plan.append((src, os.path.join(skin_data, relative)))
+            _apply_restore_plan(plan)
     except Exception as e:
         xbmc.log("Failed to restore %s. Reason: %s" % (skin_data, e), xbmc.LOGERROR)
         xbmcgui.Dialog().notification("FENtastic Plus", "Restore Failed", addon_icon, 3000)
@@ -561,6 +681,7 @@ def restore_skin(skin_save):
 # USER-CONFIG BACKUP FUNCTION
 # -------------------------------------------------
 def backup_config():
+    dialog = _backup_dialog()
     backup_name = get_keyboard_text()
     if not backup_name:
         dialog.ok("Backup Canceled", "No backup name was entered.")
@@ -642,11 +763,8 @@ def backup_config():
         with open(shelf_settings, "wb") as f:
             f.write(settings_snapshot)
 
-        result = json.loads(xbmc.executeJSONRPC(json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": "Settings.GetSettingValue",
-            "params": {"setting": "lookandfeel.skincolors"}
-        })))
-        color_name = result["result"]["value"]
+        from modules.skin_reload import effective_skin_color
+        color_name = effective_skin_color()
         if not isinstance(color_name, str) or not color_name:
             raise ValueError("No active skin color scheme returned")
         with open(os.path.join(backup_dir, "skin_color.json"), "w", encoding="utf-8") as f:
@@ -659,6 +777,13 @@ def backup_config():
             backup_copy(favs_source, os.path.join(backup_dir, fav_file))
         if include_advanced:
             backup_copy(advanced_source, os.path.join(backup_dir, advanced_file))
+
+        # Scan the exact staged payload that will be shared with the recipient.
+        # Full backups only: do not add metadata to Quick_Presets archives.
+        from modules.backup_dependencies import write_manifest
+        addon_count, dependency_scan_incomplete = write_manifest(
+            backup_dir, shelf_settings,
+            os.path.join(backup_dir, fav_file) if include_favs else None)
 
         temp_zip = zip_path + ".tmp"
         try:
@@ -680,9 +805,12 @@ def backup_config():
         if os.path.isdir(backup_dir):
             shutil.rmtree(backup_dir, ignore_errors=True)
 
+    dependency_note = "[CR][CR]Required add-ons: %d. Requirements included in the backup." % addon_count
+    if dependency_scan_incomplete:
+        dependency_note += "[CR]The requirements scan was incomplete."
     dialog.ok("Backup Completed",
               "Backup saved as: [COLOR=gold]%s.zip[/COLOR][CR]Location:[CR][COLOR=gold]%s[/COLOR]" %
-              (backup_name, os.path.normpath(zip_path)))
+              (backup_name, os.path.normpath(zip_path)) + dependency_note)
 
 
 def write_restored_skin_color(gui_path, color_name):
@@ -696,6 +824,8 @@ def write_restored_skin_color(gui_path, color_name):
         if settings is None:
             raise ValueError("Unrecognized Kodi GUI settings XML structure")
         setting = ET.SubElement(settings, "setting", {"id": "lookandfeel.skincolors"})
+    # The explicit restored choice must not be treated as Kodi's default.
+    setting.attrib.pop("default", None)
     if "value" in setting.attrib:
         setting.set("value", color_name)
     else:
@@ -713,6 +843,29 @@ def write_restored_skin_color(gui_path, color_name):
 # -------------------------------------------------
 # USER-CONFIG RESTORE FUNCTION
 # -------------------------------------------------
+def validate_cpath_cache(path):
+    """Check the positional schema used by CPaths, including legacy five-column caches."""
+    columns = ("cpath_setting", "cpath_path", "cpath_header", "cpath_type", "cpath_label")
+    with closing(sqlite3.connect(path)) as db:
+        if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("Invalid menu/widget database")
+        table = db.execute("SELECT type FROM sqlite_master WHERE name = 'custom_paths'").fetchone()
+        info = db.execute("PRAGMA table_info(custom_paths)").fetchall()
+        actual = tuple(row[1] for row in info)
+        if table != ("table",) or actual not in (columns, columns + ("cpath_disabled",)):
+            raise ValueError("Invalid menu/widget database schema")
+        # CPaths relies on INSERT OR REPLACE with a unique setting key.
+        unique_key = [row[1] for row in info if row[5]] == ["cpath_setting"]
+        for index in db.execute("PRAGMA index_list(custom_paths)"):
+            if index[2] and not index[4]:
+                name = index[1].replace('"', '""')
+                fields = [row[2] for row in db.execute('PRAGMA index_info("%s")' % name)]
+                unique_key = unique_key or fields == ["cpath_setting"]
+        if not unique_key or db.execute(
+                "SELECT 1 FROM custom_paths WHERE cpath_setting IS NULL LIMIT 1").fetchone():
+            raise ValueError("Invalid menu/widget database setting keys")
+
+
 def _copy_atomic(src, dst):
     """Replace one local file without truncating the existing destination."""
     fd, staged = tempfile.mkstemp(prefix=".fentastic-restore-", suffix=".tmp",
@@ -825,8 +978,8 @@ def _prepare_config_xmls(backup_folder, xml_dir, settings_path):
         if not os.path.isfile(path):
             continue
         if name.lower() in LEGACY_STATIC_XMLS:
-            # A previous release accidentally backed up the installed dialog.
-            # Never parse or restore that static definition.
+            # Older backups may contain static dialogs.
+            # Never parse or restore those definitions.
             continue
         canonical = config_xml_name(name)
         if not canonical or canonical in names:
@@ -843,6 +996,8 @@ def _prepare_config_xmls(backup_folder, xml_dir, settings_path):
     fill_missing_generated_xmls(backup_folder)
     names = sorted(GENERATED_CONFIG_XMLS | set(names))
     settings_tree = ET.parse(settings_path)
+    from modules.menu_icons import migrate_settings_tree
+    migrate_settings_tree(settings_tree.getroot())
     if settings_tree.getroot().tag != "settings":
         raise ValueError("Invalid skin settings XML")
     setting = next((n for n in settings_tree.getroot().iter("setting")
@@ -876,7 +1031,9 @@ def _prepare_config_xmls(backup_folder, xml_dir, settings_path):
 
     # All migrations happen in staging; any unexpected error aborts before
     # changing the live skin. Strict mode propagates failed writes/parses.
-    repair_generated_menu_includes(backup_folder, strict=True)
+    backup_icon = next((node.text or "" for node in settings_tree.getroot().iter("setting")
+                        if node.get("id", "").casefold() == "topbarcustommenuicon"), "")
+    repair_generated_menu_includes(backup_folder, strict=True, topbar_icon=backup_icon)
     repair_native_widget_includes(backup_folder, strict=True)
     for name in names:
         ET.parse(os.path.join(backup_folder, name))
@@ -884,6 +1041,7 @@ def _prepare_config_xmls(backup_folder, xml_dir, settings_path):
 
 
 def restore_config(selected_filename=None):
+    dialog = _backup_dialog()
     base_backup_dir = get_backup_subdir("User_Configs")
     backups = sorted((name for name in os.listdir(base_backup_dir)
                       if name.lower().endswith('.zip')
@@ -943,7 +1101,7 @@ def restore_config(selected_filename=None):
 
         gui_src = os.path.join(extract_path, gui_file)
         if os.path.isfile(gui_src):
-            ET.parse(gui_src)
+            _validate_settings_xml(gui_src, gui_file)
             if not dialog.yesno(
                     "Restore GUI Settings",
                     "This backup includes guisettings.xml.[CR][CR]"
@@ -960,7 +1118,7 @@ def restore_config(selected_filename=None):
 
         fav_src = os.path.join(extract_path, fav_file)
         if os.path.isfile(fav_src):
-            ET.parse(fav_src)
+            _validate_settings_xml(fav_src, fav_file)
             if not dialog.yesno(
                     "Restore Favourites",
                     "This backup includes favourites.xml.[CR][CR]"
@@ -973,8 +1131,7 @@ def restore_config(selected_filename=None):
 
         advanced_src = os.path.join(extract_path, advanced_file)
         if os.path.isfile(advanced_src):
-            if ET.parse(advanced_src).getroot().tag.lower() != "advancedsettings":
-                raise ValueError("Invalid advancedsettings.xml in backup")
+            _validate_settings_xml(advanced_src, advanced_file)
             if not dialog.yesno(
                     "Restore Advanced Settings",
                     "This backup includes advancedsettings.xml.[CR][CR]"
@@ -988,11 +1145,7 @@ def restore_config(selected_filename=None):
 
         db_src = os.path.join(extract_path, "cpath_cache.db")
         if os.path.isfile(db_src):
-            with closing(sqlite3.connect(db_src)) as db:
-                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise ValueError("Invalid menu/widget database")
-                db.execute("SELECT cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label "
-                           "FROM custom_paths LIMIT 0")
+            validate_cpath_cache(db_src)
 
         # Stage even the colour-only GUI change. Declining GUI restoration must
         # not discard the backed-up skin colour (the existing restore behaviour).
@@ -1032,11 +1185,16 @@ def restore_config(selected_filename=None):
         if gui_src:
             plan.append((gui_src, gui_dst))
 
+        # Informational only. Report the actual staged configuration (including
+        # legacy backups) before any live write; availability never blocks restore.
+        from modules.backup_dependencies import show_restore_requirements
+        dependency_summary = show_restore_requirements(dialog, extract_path, settings_src, fav_src)
+
         if not dialog.yesno(
             "Restore Ready",
-            "Backup: [COLOR=gold]%s[/COLOR][CR][CR]"
+            "Backup: [COLOR=gold]%s[/COLOR][CR][CR]%s[CR][CR]"
             "Select OK to apply the backup and force close Kodi.[CR][CR]"
-            "Restart Kodi to load the restored configuration." % selected_backup,
+            "Restart Kodi to load the restored configuration." % (selected_backup, dependency_summary),
             nolabel="Cancel", yeslabel="OK"
         ):
             return
@@ -1064,6 +1222,7 @@ def restore_config(selected_filename=None):
 # USER-CONFIG EXPORT FUNCTION
 # -------------------------------------------------
 def export_config():
+    dialog = _backup_dialog()
     base_backup_dir = get_backup_subdir("User_Configs")
 
     backups = [f for f in xbmcvfs.listdir(base_backup_dir)[1] if f.lower().endswith(".zip")]
@@ -1089,10 +1248,10 @@ def export_config():
     export_path = os.path.join(dest_dir, backup_name)
 
     try:
-        if os.path.exists(export_path):
-            os.remove(export_path)
-
-        copy_file(backup_path, export_path)
+        if _same_file(backup_path, export_path):
+            dialog.ok("Export Backup", "The backup is already in this location.")
+            return
+        copy_file(backup_path, export_path, validate_zip=True)
 
     except Exception as e:
         dialog.ok("Export Error", f"Failed to export backup:\n{e}")
@@ -1105,6 +1264,7 @@ def export_config():
 # USER-CONFIG IMPORT FUNCTION
 # -------------------------------------------------
 def import_config():
+    dialog = _backup_dialog()
     zip_path = dialog.browseSingle(1, "Select FENtastic Plus Backup ZIP", "", ".zip", False, False)
     if not zip_path:
         return
@@ -1261,31 +1421,46 @@ def run_pre_config_mode(config):
     config = str(config or "").strip().lower()
 
     configs = {
-        "fenlight_basic":   {"label": "Fen Light Basic",    "cfg": fen_cfg,       "db": fen_db,       "search_provider": "1"},
+        "fenlight_basic":   {"label": "Fen Light Standard",    "cfg": fen_cfg,       "db": fen_db,       "search_provider": "1"},
         "fenlight_trakt":   {"label": "Fen Light Trakt",    "cfg": fen_tk_cfg,    "db": fen_tk_db,    "search_provider": "1"},
         "fenlight_anime":   {"label": "Fen Light Anime",    "cfg": fen_anime_cfg, "db": fen_anime_db, "search_provider": "1"},
 
-        "redlight_basic":   {"label": "Red Light Basic",    "cfg": red_cfg,       "db": red_db,       "search_provider": "5"},
+        "redlight_basic":   {"label": "Red Light Standard",    "cfg": red_cfg,       "db": red_db,       "search_provider": "5"},
         "redlight_trakt":   {"label": "Red Light Trakt",    "cfg": red_tk_cfg,    "db": red_tk_db,    "search_provider": "5"},
         "redlight_anime":   {"label": "Red Light Anime",    "cfg": red_anime_cfg, "db": red_anime_db, "search_provider": "5"},
 
-        "pov_basic":        {"label": "POV Basic",          "cfg": pov_cfg,       "db": pov_db,       "search_provider": "3"},
+        "pov_basic":        {"label": "POV Standard",          "cfg": pov_cfg,       "db": pov_db,       "search_provider": "3"},
         "pov_trakt":        {"label": "POV Trakt",          "cfg": pov_tk_cfg,    "db": pov_tk_db,    "search_provider": "3"},
         "pov_anime":        {"label": "POV Anime",          "cfg": pov_anime_cfg, "db": pov_anime_db, "search_provider": "3"},
 
-        "umbrella_basic":   {"label": "Umbrella Basic",     "cfg": umb_cfg,       "db": umb_db,       "search_provider": "2"},
+        "umbrella_basic":   {"label": "Umbrella Standard",     "cfg": umb_cfg,       "db": umb_db,       "search_provider": "2"},
         "umbrella_trakt":   {"label": "Umbrella Trakt",     "cfg": umb_tk_cfg,    "db": umb_tk_db,    "search_provider": "2"},
 
-        "gears_basic":      {"label": "The Gears Basic",    "cfg": gears_cfg,     "db": gears_db,     "search_provider": "4"},
+        "gears_basic":      {"label": "The Gears Standard",    "cfg": gears_cfg,     "db": gears_db,     "search_provider": "4"},
         "gears_trakt":      {"label": "The Gears Trakt",    "cfg": gears_tk_cfg,  "db": gears_tk_db,  "search_provider": "4"},
 
-        "tmdbh":            {"label": "TMDb Helper",        "cfg": tmdbh_cfg,     "db": tmdbh_db,     "search_provider": "0"},
+        "seren_basic": {"label": "Seren Standard", "cfg": os.path.join(skin_path, "resources/pre_configs/Seren_Basic/menus_widgets"), "db": os.path.join(skin_path, "resources/pre_configs/Seren_Basic/database"), "search_provider": "6", "addon": "plugin.video.seren"},
+        "seren_anime": {"label": "Seren Anime", "cfg": os.path.join(skin_path, "resources/pre_configs/Seren_Anime/menus_widgets"), "db": os.path.join(skin_path, "resources/pre_configs/Seren_Anime/database"), "search_provider": "6", "addon": "plugin.video.seren"},
+        "seren_trakt": {"label": "Seren Trakt", "cfg": os.path.join(skin_path, "resources/pre_configs/Seren_Trakt/menus_widgets"), "db": os.path.join(skin_path, "resources/pre_configs/Seren_Trakt/database"), "search_provider": "6", "addon": "plugin.video.seren"},
+        "prism_basic": {"label": "Prism Standard", "cfg": os.path.join(skin_path, "resources/pre_configs/Prism_Basic/menus_widgets"), "db": os.path.join(skin_path, "resources/pre_configs/Prism_Basic/database"), "search_provider": "7", "addon": "plugin.video.prism"},
+        "prism_anime": {"label": "Prism Anime", "cfg": os.path.join(skin_path, "resources/pre_configs/Prism_Anime/menus_widgets"), "db": os.path.join(skin_path, "resources/pre_configs/Prism_Anime/database"), "search_provider": "7", "addon": "plugin.video.prism"},
+        "prism_simkl": {"label": "Prism Simkl", "cfg": os.path.join(skin_path, "resources/pre_configs/Prism_Simkl/menus_widgets"), "db": os.path.join(skin_path, "resources/pre_configs/Prism_Simkl/database"), "search_provider": "7", "addon": "plugin.video.prism"},
+        "tmdbh_standard":   {"label": "TMDb Helper Standard", "cfg": tmdbh_standard_cfg, "db": tmdbh_standard_db, "search_provider": "0", "addon": "plugin.video.themoviedb.helper"},
+        "tmdbh_trakt":      {"label": "TMDb Helper Trakt",    "cfg": tmdbh_cfg,          "db": tmdbh_db,          "search_provider": "0", "addon": "plugin.video.themoviedb.helper"},
     }
+
+    # Preserve the previous TMDb Helper preset action.
+    if config == "tmdbh":
+        config = "tmdbh_trakt"
 
     selected = configs.get(config)
 
     if not selected:
         dialog.ok("FENtastic Plus", "The selected preset is not available.")
+        return
+
+    if selected.get("addon") and not xbmc.getCondVisibility("System.HasAddon(%s)" % selected["addon"]):
+        preconfig_addon_notinstalled(selected["label"].rsplit(" ", 1)[0])
         return
 
     mode_label = selected["label"]
@@ -1310,5 +1485,6 @@ def run_pre_config_mode(config):
     invalidate_stacked_widgets()
     load_all_menu_labels()
     xbmc.executebuiltin("Skin.SetBool(noiconsilhouettes)")
-    xbmc.executebuiltin("ReloadSkin()")
+    from modules.skin_reload import request_skin_reload
+    request_skin_reload()
     dialog.notification("FENtastic Plus", f"{mode_label} preset applied!", addon_icon, 3000)

@@ -11,11 +11,14 @@ import xml.etree.ElementTree as ET
 from contextlib import closing
 
 import xbmc
+import xbmcaddon
 import xbmcgui
 import xbmcvfs
+from modules.skin_reload import (effective_skin_color, in_skin_settings,
+                                 queue_skin_color, request_skin_reload)
 from modules.backup_restore import (get_backup_directory, skin_id, config_xml_name,
                                     GENERATED_CONFIG_XMLS, LEGACY_STATIC_XMLS,
-                                    fill_missing_generated_xmls)
+                                    fill_missing_generated_xmls, validate_cpath_cache)
 
 TITLE = 'FENtastic Plus Presets'
 MAX_PRESETS = 6
@@ -24,7 +27,8 @@ SETTINGS = xbmcvfs.translatePath('special://profile/addon_data/%s/settings.xml' 
 SKIN_XML = xbmcvfs.translatePath('special://skin/xml/')
 STATE = os.path.join(DATA, 'quick_preset_active.json')
 CACHE = os.path.join(DATA, 'cpath_cache.db')
-ICON = xbmcvfs.translatePath('special://home/addons/script.fentastic.helper/resources/icon.png')
+ICON = os.path.join(xbmcvfs.translatePath(xbmcaddon.Addon('script.fentastic.helper').getAddonInfo('path')),
+                    'resources', 'icon.png')
 
 
 def _directory():
@@ -66,6 +70,10 @@ def clear_active_preset():
 
 
 def _color(method, value=None):
+    if method.endswith('GetSettingValue'):
+        return effective_skin_color()
+    if in_skin_settings():
+        return queue_skin_color(value)
     params = {'setting': 'lookandfeel.skincolors'}
     if value is not None:
         params['value'] = value
@@ -80,6 +88,8 @@ def _settings(data):
     root = ET.fromstring(data)
     if root.tag != 'settings':
         raise ValueError('Invalid skin settings XML')
+    from modules.menu_icons import migrate_settings_tree
+    migrate_settings_tree(root)
     result = {}
     for node in root.iter('setting'):
         key = node.get('id')
@@ -100,14 +110,60 @@ def _apply_setting(key, setting):
         xbmc.executebuiltin('Skin.Reset(%s)' % key)
 
 
-def _snapshot_cache(archive):
-    if not os.path.isfile(CACHE):
-        return
+def _create_empty_cache(path):
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE custom_paths (cpath_setting text unique, cpath_path text, "
+                   "cpath_header text, cpath_type text, cpath_label text, "
+                   "cpath_disabled integer NOT NULL DEFAULT 0)")
+        db.commit()
+
+
+def _xml_signature(path):
+    def signature(node):
+        return (node.tag, tuple(sorted(node.attrib.items())), (node.text or "").strip(),
+                tuple(signature(child) for child in node))
+    return signature(ET.parse(path).getroot())
+
+
+def _empty_cache_safe(xml_dir, topbar_icon):
+    """Only allow database-less configs that match installed default includes.
+
+    Search history is unrelated to the menu/widget cache. Main menu order,
+    colors and user settings are restored separately.
+    """
+    from modules.cpath_maker import repair_generated_menu_includes
+    from modules.widget_configs import repair_native_widget_includes
+    names = GENERATED_CONFIG_XMLS - {"script-fentastic-search_history.xml"}
+    with tempfile.TemporaryDirectory(prefix="fentastic_preset_defaults_") as temp:
+        defaults = os.path.join(temp, "defaults")
+        actual = os.path.join(temp, "actual")
+        os.makedirs(defaults)
+        os.makedirs(actual)
+        fill_missing_generated_xmls(defaults)
+        for name in names:
+            source = os.path.join(xml_dir, name)
+            if os.path.isfile(source):
+                shutil.copy2(source, os.path.join(actual, name))
+        fill_missing_generated_xmls(actual)
+        for folder in (defaults, actual):
+            repair_generated_menu_includes(folder, strict=True, topbar_icon=topbar_icon)
+            repair_native_widget_includes(folder, strict=True)
+        return all(_xml_signature(os.path.join(defaults, name)) ==
+                   _xml_signature(os.path.join(actual, name)) for name in names)
+
+
+def _snapshot_cache(archive, topbar_icon):
     with tempfile.TemporaryDirectory(prefix='fentastic_preset_cache_') as temp:
         snapshot = os.path.join(temp, 'cache.db')
-        with closing(sqlite3.connect(CACHE, timeout=10)) as source:
-            with closing(sqlite3.connect(snapshot, timeout=10)) as dest:
-                source.backup(dest)
+        if os.path.isfile(CACHE):
+            with closing(sqlite3.connect(CACHE, timeout=10)) as source:
+                with closing(sqlite3.connect(snapshot, timeout=10)) as dest:
+                    source.backup(dest)
+        elif _empty_cache_safe(SKIN_XML, topbar_icon):
+            _create_empty_cache(snapshot)
+        else:
+            raise ValueError("Menu/widget database is missing. Restore a complete configuration before saving a preset.")
+        validate_cpath_cache(snapshot)
         archive.write(snapshot, 'cpath_cache.db')
 
 
@@ -139,7 +195,9 @@ def save_preset():
         from modules.confluence_shortcuts import snapshot_settings
         with open(SETTINGS, 'rb') as f:
             settings = snapshot_settings(f.read())
-        _settings(settings)
+        captured_settings = _settings(settings)
+        preset_icon = next((value[1] for key, value in captured_settings.items()
+                            if key.casefold() == "topbarcustommenuicon"), "")
         if enable_top_bar:
             # Kodi may not have flushed Skin.SetBool to settings.xml yet.
             # Ensure the archived snapshot includes the enabled setting.
@@ -161,7 +219,7 @@ def save_preset():
             archive.writestr('skin_color.json', json.dumps({'lookandfeel.skincolors': color}))
             for filename_xml in xmls:
                 archive.write(os.path.join(SKIN_XML, filename_xml), 'skin_files/' + filename_xml)
-            _snapshot_cache(archive)
+            _snapshot_cache(archive, preset_icon)
         os.replace(staged, dest)
         # A newly saved preset matches the current configuration.
         _set_active(filename)
@@ -212,7 +270,7 @@ def restore_preset(filename):
                 original_settings = _settings(snapshot_settings(f.read()))
             color = json.loads(archive.read('skin_color.json').decode('utf-8'))['lookandfeel.skincolors']
             if not isinstance(color, str) or not color:
-                raise ValueError('Invalid skin colour')
+                raise ValueError('Invalid skin color')
             from modules.main_menu_order import (ORDER_SETTING, DEFAULT_MENU_ORDER, MENU_ITEMS,
                                                  order_from_xml, normalize_order, serialize_order, render_order)
             archived_menu = members.pop("Includes_MainMenu.xml", None)
@@ -242,7 +300,9 @@ def restore_preset(filename):
                     f.write(menu_text)
                 from modules.cpath_maker import repair_generated_menu_includes
                 from modules.widget_configs import repair_native_widget_includes
-                repair_generated_menu_includes(staged_xml, strict=True)
+                preset_icon = next((value[1] for key, value in settings.items()
+                                    if key.casefold() == "topbarcustommenuicon"), "")
+                repair_generated_menu_includes(staged_xml, strict=True, topbar_icon=preset_icon)
                 repair_native_widget_includes(staged_xml, strict=True)
                 xmls = sorted(os.listdir(staged_xml))
                 for name in xmls:
@@ -258,17 +318,24 @@ def restore_preset(filename):
                         originals[n] = None
                 old_color = _color('Settings.GetSettingValue')
                 cache_original = os.path.join(temp, 'cache_original.db')
+                cache_new = os.path.join(temp, 'cache_new.db')
                 if 'cpath_cache.db' in names:
-                    cache_new = os.path.join(temp, 'cache_new.db')
                     with open(cache_new, 'wb') as f:
                         f.write(archive.read('cpath_cache.db'))
-                    with closing(sqlite3.connect(cache_new)) as db:
-                        if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
-                            raise ValueError('Invalid widget cache')
-                    if os.path.isfile(CACHE):
-                        with closing(sqlite3.connect(CACHE, timeout=10)) as src:
-                            with closing(sqlite3.connect(cache_original, timeout=10)) as dst:
-                                src.backup(dst)
+                elif _empty_cache_safe(staged_xml, preset_icon):
+                    _create_empty_cache(cache_new)
+                else:
+                    # XML alone cannot reconstruct disabled items or all saved
+                    # widget metadata. Never retain an unrelated live cache.
+                    raise ValueError("This preset has custom menus or widgets but no database. "
+                                     "Restore the original configuration and save the preset again.")
+                validate_cpath_cache(cache_new)
+                cache_existed = os.path.isfile(CACHE)
+                if cache_existed:
+                    with closing(sqlite3.connect(CACHE, timeout=10)) as src:
+                        with closing(sqlite3.connect(cache_original, timeout=10)) as dst:
+                            src.backup(dst)
+                cache_attempted = False
                 try:
                     from modules.backup_restore import _copy_atomic
                     for n in xmls:
@@ -287,11 +354,11 @@ def restore_preset(filename):
                     for key, value in settings.items():
                         _apply_setting(key, value)
                     _color('Settings.SetSettingValue', color)
-                    if 'cpath_cache.db' in names:
-                        os.makedirs(DATA, exist_ok=True)
-                        with closing(sqlite3.connect(cache_new)) as src:
-                            with closing(sqlite3.connect(CACHE)) as dst:
-                                src.backup(dst)
+                    os.makedirs(DATA, exist_ok=True)
+                    cache_attempted = True
+                    with closing(sqlite3.connect(cache_new)) as src:
+                        with closing(sqlite3.connect(CACHE)) as dst:
+                            src.backup(dst)
                 except Exception:
                     for n, content in originals.items():
                         dest = os.path.join(SKIN_XML, n)
@@ -307,10 +374,13 @@ def restore_preset(filename):
                         if key not in ('backup_directory', 'FENtastic.Preset.SwitchIconOn'):
                             _apply_setting(key, value)
                     _color('Settings.SetSettingValue', old_color)
-                    if os.path.isfile(cache_original):
-                        with closing(sqlite3.connect(cache_original)) as src:
-                            with closing(sqlite3.connect(CACHE)) as dst:
-                                src.backup(dst)
+                    if cache_attempted:
+                        if os.path.isfile(cache_original):
+                            with closing(sqlite3.connect(cache_original)) as src:
+                                with closing(sqlite3.connect(CACHE)) as dst:
+                                    src.backup(dst)
+                        elif not cache_existed and os.path.isfile(CACHE):
+                            os.remove(CACHE)
                     raise
         from modules.cpath_maker import invalidate_stacked_widgets
 
@@ -318,7 +388,7 @@ def restore_preset(filename):
         _set_active(filename)
         # Alternate the top-bar switch graphic after each successful restore.
         xbmc.executebuiltin('Skin.ToggleSetting(FENtastic.Preset.SwitchIconOn)')
-        xbmc.executebuiltin('ReloadSkin()')
+        request_skin_reload()
         dialog.notification(TITLE, '%s Preset Active' % filename[:-4], ICON, 3000)
     except Exception as exc:
         xbmc.log('FENtastic Plus preset restore failed: %s' % exc, xbmc.LOGERROR)

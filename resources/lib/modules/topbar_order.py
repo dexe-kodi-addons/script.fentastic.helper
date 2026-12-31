@@ -1,3 +1,4 @@
+from modules.skin_reload import request_skin_reload
 import xbmc
 import xbmcgui
 from modules.management_dialog import select_management, SAVE, CANCEL, MOVE_OPTIONS
@@ -85,7 +86,7 @@ def manage_order(reset=False):
             order[slot] = item
         for key, item in zip(keys, order):
             xbmc.executebuiltin('Skin.SetString(%s,%s)' % (key, item), True)
-    xbmc.executebuiltin('ReloadSkin()')
+    request_skin_reload()
 
 
 def open_topbar_menu():

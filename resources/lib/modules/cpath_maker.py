@@ -12,6 +12,7 @@ from threading import Thread
 from contextlib import closing, contextmanager
 from modules.management_dialog import select_management, SAVE, CANCEL, MOVE_OPTIONS
 from modules import xmls
+from modules.menu_icons import ICON_ROOT, normalize_icon_path, topbar_radio_artwork_xml, TOPBAR_RADIO_ARTWORK
 from modules.item_visibility import status_label, toggle_label, enabled_tabs, enabled_sql, widget_has_active_content
 from modules.widget_configs import MAX_WIDGET_TABS
 
@@ -93,7 +94,7 @@ def repair_empty_submenu_includes(xml_dir=None, strict=False):
     return repaired
 
 
-def repair_topbar_custom_menu_include(xml_dir=None, strict=False):
+def repair_topbar_custom_menu_include(xml_dir=None, strict=False, topbar_icon=None):
     """Repair missing button and empty item definitions without rebuilding user menus."""
     path = os.path.join(xml_dir or xbmcvfs.translatePath("special://skin/xml/"),
                         "script-fentastic-topbar_custom_menu.xml")
@@ -105,16 +106,27 @@ def repair_topbar_custom_menu_include(xml_dir=None, strict=False):
         items = root.findall("./include[@name='TopBarCustomMenuItems']")
         if len(items) != 1:
             return False
-        buttons = root.findall("./include[@name='FENtasticTopBarCustomMenuButton']")
-        if len(buttons) > 1:
-            return False
+        # Synchronize only the generated control definitions. Preserve the
+        # custom menu's existing actions, labels, order, and placeholders.
+        expected = ET.fromstring(
+            xmls.topbar_custom_menu_xml_start.format(
+                radio_artwork=topbar_radio_artwork_xml(topbar_icon))
+            + xmls.topbar_custom_menu_xml_end
+        )
+
+        def signature(node):
+            return (node.tag, tuple(sorted(node.attrib.items())), (node.text or "").strip(),
+                    tuple(signature(child) for child in node))
+
         changed = False
-        if not buttons:
-            button = ET.fromstring(
-                xmls.topbar_custom_menu_xml_start.format(topbar_icon="$VAR[TopBarCustomMenuIconVar]")
-                + xmls.topbar_custom_menu_xml_end
-            ).find("./include[@name='FENtasticTopBarCustomMenuButton']")
-            root.insert(list(root).index(items[0]), button)
+        for name in ("FENtasticTopBarCustomMenuButton", TOPBAR_RADIO_ARTWORK):
+            wanted = expected.find("./include[@name='%s']" % name)
+            current = root.findall("./include[@name='%s']" % name)
+            if len(current) == 1 and signature(current[0]) == signature(wanted):
+                continue
+            for node in current:
+                root.remove(node)
+            root.insert(list(root).index(items[0]), wanted)
             changed = True
         if not len(items[0]) and not (items[0].text or "").strip():
             items[0].append(ET.fromstring(xmls.topbar_custom_menu_xml_empty))
@@ -139,11 +151,64 @@ def repair_topbar_custom_menu_include(xml_dir=None, strict=False):
         return False
 
 
-def repair_generated_menu_includes(xml_dir=None, strict=False):
-    """Check both menu types, even if the first check made a repair."""
+def repair_main_menu_icon_paths(xml_dir=None, strict=False):
+    directory = xml_dir or xbmcvfs.translatePath("special://skin/xml/")
+    changed = False
+    for section in ("movies", "tvshows") + tuple("custom%d" % n for n in range(1, 7)):
+        path = os.path.join(directory, "script-fentastic-main_menu_%s.xml" % section)
+        try:
+            parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+            root = ET.parse(path, parser=parser).getroot()
+            updated = False
+            for node in root.iter("thumb"):
+                original = node.text
+                normalized = normalize_icon_path(original)
+                if normalized != original:
+                    node.text = normalized
+                    updated = True
+            if updated:
+                atomic_xml_write(path, '<?xml version="1.0" encoding="UTF-8"?>\n'
+                                 + ET.tostring(root, encoding="unicode") + "\n")
+                changed = True
+        except FileNotFoundError:
+            continue
+        except (OSError, ET.ParseError, ValueError) as exc:
+            if strict:
+                raise
+            xbmc.log("FENtastic: unable to migrate main menu icon paths (%s)" %
+                     type(exc).__name__, xbmc.LOGWARNING)
+    return changed
+
+
+def repair_search_history_include(xml_dir=None, strict=False):
+    """Migrate legacy static history actions, including old Red Light paths."""
+    path = os.path.join(xml_dir or xbmcvfs.translatePath("special://skin/xml/"),
+                        "script-fentastic-search_history.xml")
+    try:
+        with open(path, encoding="utf-8-sig") as stream:
+            text = stream.read()
+        updated = re.sub(
+            r"RunScript\(script\.(?:fen|red)tastic\.helper,mode=re_search,query=\$INFO\[Skin\.String\(SearchHistory\.(\d+)\)\]\)",
+            r"RunScript(script.fentastic.helper,mode=re_search,slot=\1)", text)
+        if updated != text:
+            atomic_xml_write(path, updated)
+            return True
+    except FileNotFoundError:
+        return False
+    except (OSError, ET.ParseError, ValueError) as exc:
+        if strict:
+            raise
+        xbmc.log("FENtastic: unable to repair search history (%s)" % type(exc).__name__, xbmc.LOGWARNING)
+    return False
+
+
+def repair_generated_menu_includes(xml_dir=None, strict=False, topbar_icon=None):
+    """Repair all generated menu types, including legacy icon paths."""
     submenu_changed = repair_empty_submenu_includes(xml_dir, strict)
-    topbar_changed = repair_topbar_custom_menu_include(xml_dir, strict)
-    return submenu_changed or topbar_changed
+    topbar_changed = repair_topbar_custom_menu_include(xml_dir, strict, topbar_icon)
+    icon_changed = repair_main_menu_icon_paths(xml_dir, strict)
+    history_changed = repair_search_history_include(xml_dir, strict)
+    return submenu_changed or topbar_changed or icon_changed or history_changed
 
 
 settings_path = xbmcvfs.translatePath("special://profile/addon_data/script.fentastic.helper/")
@@ -464,7 +529,7 @@ def get_main_menu_icon(media_type):
     value = xbmc.getInfoLabel("Skin.String(%s)" % key) if key else ""
     if not value:
         value = default_icons.get(media_type, "")
-    return value
+    return normalize_icon_path(value)
 
 
 def get_activate_window(path):
@@ -777,7 +842,7 @@ class CPaths:
             self.update_skin_strings()
         elif self.path_type == "submenu":
             self.update_submenu_visibility(self.fetch_current_cpaths())
-        Thread(target=self.reload_skin).start()
+        self.schedule_skin_reload()
 
     def add_cpath_to_database(self, cpath_setting, cpath_path, cpath_header, cpath_type, cpath_label):
         self.refresh_cpaths = True
@@ -1037,7 +1102,7 @@ class CPaths:
         self.write_xml(xml_file, final_format, reload_skin=False)
         self.update_skin_strings()
         if reload_skin:
-            Thread(target=self.reload_skin).start()
+            self.schedule_skin_reload()
 
     def make_widget_xml(self, active_cpaths, reload_skin=True, prepare_only=False):
         if not self.refresh_cpaths:
@@ -1101,7 +1166,7 @@ class CPaths:
         if xbmc.getCondVisibility("Skin.HasSetting(ConfluenceLookFeel)"):
             window.setProperty("fentastic.confluence.refresh", "true")
         if reload_skin:
-            Thread(target=self.reload_skin).start()
+            self.schedule_skin_reload()
 
     def tabbed_widget_xml(self, widget, list_id):
         # One static tab selector and one dynamic content container.
@@ -1231,7 +1296,7 @@ class CPaths:
     def write_xml(self, xml_file, final_format, reload_skin=True):
         atomic_xml_write(xml_file, final_format)
         if reload_skin:
-            Thread(target=self.reload_skin).start()
+            self.schedule_skin_reload()
 
     # -------------------------------------------------
     # MENU, WIDGET, AND SUBMENU MANAGEMENT
@@ -1358,7 +1423,7 @@ class CPaths:
         self.write_xml(xml_file, final_format, reload_skin=False)
         self.update_submenu_visibility(active_cpaths)
         if reload_skin:
-            Thread(target=self.reload_skin).start()
+            self.schedule_skin_reload()
 
     def update_submenu_visibility(self, active_cpaths):
         submenu_setting = "FENtastic.Submenu.%s" % self.media_type
@@ -1393,9 +1458,10 @@ class CPaths:
     def make_topbar_custom_menu_xml(self, active_cpaths, reload_skin=True, topbar_icon=None, prepare_only=False):
         active_cpaths = {key: item for key, item in active_cpaths.items() if not item.get("disabled")}
         xml_file = "special://skin/xml/script-fentastic-topbar_custom_menu.xml"
-        topbar_icon = topbar_icon or xbmc.getInfoLabel("Skin.String(TopBarCustomMenuIcon)") or "icons/system.png"
-        topbar_icon = xml_attribute(topbar_icon)
-        final_format = xmls.topbar_custom_menu_xml_start.format(topbar_icon=topbar_icon)
+        # Resolve the chosen filename and geometry now, rather than asking a
+        # native radio texture to evaluate a dynamic $VAR expression.
+        final_format = xmls.topbar_custom_menu_xml_start.format(
+            radio_artwork=topbar_radio_artwork_xml(topbar_icon))
         dialog_helper_modes = {
             "open_search_dialog": 1107,
             "open_trakt_authorization_dialog": 1108,
@@ -1465,17 +1531,17 @@ class CPaths:
             if choice == SAVE:
                 break
             if choice == 0:
-                last_folder = folder or xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)")
+                last_folder = normalize_icon_path(folder or xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)"))
                 if not last_folder or not xbmcvfs.exists(last_folder):
-                    last_folder = "special://skin/extras/topbar/"
+                    last_folder = ICON_ROOT
                 result = dialog.browse(2, "Select custom menu icon", "pictures", ".png|.jpg|.jpeg|.gif|.tbn", False, False, last_folder)
                 if result and result.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".tbn")):
-                    icon = result
-                    folder = icon.rsplit("/", 1)[0] + "/"
+                    icon = normalize_icon_path(result)
+                    folder = icon.replace("\\", "/").rsplit("/", 1)[0] + "/"
             elif choice == 1:
                 icon = default_icon
         if folder:
-            xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % folder)
+            xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % quoted_skin_string(folder))
         if icon != original:
             xbmc.executebuiltin("Skin.SetString(TopBarCustomMenuIcon,%s)" % quoted_skin_string(icon))
             self.make_topbar_custom_menu_xml(self.fetch_current_cpaths(), topbar_icon=icon)
@@ -1797,29 +1863,18 @@ class CPaths:
     # -------------------------------------------------
     # SKIN RELOAD AND REBUILD
     # -------------------------------------------------
+    def schedule_skin_reload(self):
+        from modules.skin_reload import in_skin_settings
+        # Mark pending before returning from management dialogs. Outside
+        # settings, retain asynchronous reload/widget initialization.
+        if in_skin_settings():
+            self.reload_skin()
+        else:
+            Thread(target=self.reload_skin).start()
+
     def reload_skin(self):
-        key = "fentastic.clear_path_refresh"
-        if window.getProperty(key) == "true":
-            return
-        window.setProperty(key, "true")
-        monitor = xbmc.Monitor()
-        try:
-            for _ in range(120):
-                if monitor.abortRequested():
-                    return
-                if xbmcgui.getCurrentWindowId() != 10035:
-                    break
-                if monitor.waitForAbort(0.5):
-                    return
-            else:
-                xbmc.log("FENtastic: reload deferred; settings window still open", xbmc.LOGWARNING)
-                return
-            if monitor.waitForAbort(0.2):
-                return
-            xbmc.executebuiltin("ReloadSkin()", True)
-            starting_widgets()
-        finally:
-            window.clearProperty(key)
+        from modules.skin_reload import request_skin_reload
+        request_skin_reload(restart_widgets=True)
 
     def clean_header(self, header):
         return header.replace("[B]", "").replace("[/B]", "").replace(" >>", "")
@@ -1881,7 +1936,7 @@ class CPaths:
             self.update_skin_strings()
 
             if reload_skin:
-                Thread(target=self.reload_skin).start()
+                self.schedule_skin_reload()
 
 
 # -------------------------------------------------
@@ -1968,17 +2023,17 @@ def manage_main_menu_icon(cpath_setting):
         if choice == SAVE:
             break
         if choice == 0:
-            last_folder = folder or xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)")
+            last_folder = normalize_icon_path(folder or xbmc.getInfoLabel("Skin.String(fentastic.last_icon_folder)"))
             if not last_folder or not xbmcvfs.exists(last_folder):
                 last_folder = "special://skin/extras/icons/"
             result = dialog.browse(2, "Select icon image", "pictures", ".png|.jpg|.jpeg|.gif|.tbn", False, False, last_folder)
             if result and result.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".tbn")):
-                icon = result
-                folder = icon.rsplit("/", 1)[0] + "/"
+                icon = normalize_icon_path(result)
+                folder = icon.replace("\\", "/").rsplit("/", 1)[0] + "/"
         elif choice == 1:
             icon = ""
     if folder:
-        xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % folder)
+        xbmc.executebuiltin("Skin.SetString(fentastic.last_icon_folder,%s)" % quoted_skin_string(folder))
     if icon == original:
         return
     xbmc.executebuiltin("Skin.SetString(%s,%s)" % (cpath_setting, quoted_skin_string(icon)))
@@ -2006,6 +2061,7 @@ def restore_missing_search_history_include():
 
 def remake_all_cpaths(silent=False, inherit_menu_order=True):
     restore_missing_search_history_include()
+    repair_search_history_include()
     for item in (
         "movie.widget",
         "tvshow.widget",
@@ -2057,9 +2113,8 @@ def remake_all_cpaths(silent=False, inherit_menu_order=True):
     from modules.main_menu_order import restore_saved_main_menu_order
     restore_saved_main_menu_order(inherit_current=inherit_menu_order)
 
-    invalidate_stacked_widgets()
-    xbmc.executebuiltin("ReloadSkin()", True)
-    starting_widgets()
+    from modules.skin_reload import request_skin_reload
+    request_skin_reload(restart_widgets=True)
 
     if not silent:
         xbmcgui.Dialog().ok("FENtastic", "Menus and widgets rebuilt")

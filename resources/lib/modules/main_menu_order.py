@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from modules.skin_reload import request_skin_reload
 import os
 import re
 import tempfile
@@ -278,7 +279,7 @@ def _save_and_reload(dialog, path, text, full_order, enabled_order, visibility_c
 		xbmc.log("FENtastic Helper: Unable to save main menu order: %s" % exc, xbmc.LOGERROR)
 		dialog.ok("FENtastic", "Unable to save the main menu order.")
 		return
-	xbmc.executebuiltin("ReloadSkin()")
+	request_skin_reload()
 
 
 def manage_main_menu_order():
@@ -352,6 +353,6 @@ def reset_main_menu_order(reload_skin=False):
 		xbmc.log("FENtastic Helper: Unable to reset main menu order: %s" % exc, xbmc.LOGERROR)
 		return False
 	if reload_skin:
-		xbmc.executebuiltin("ReloadSkin()")
+		request_skin_reload()
 	return True
 

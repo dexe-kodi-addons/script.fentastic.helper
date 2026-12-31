@@ -3,9 +3,11 @@ import xbmc
 import xbmcgui
 import xbmcvfs
 import sys
+import json
 import sqlite3 as database
 from urllib.parse import quote
 from urllib.parse import quote_plus
+from modules.cpath_maker import quoted_skin_string
 
 # Variables
 MAX_HISTORY_ITEMS = 20
@@ -13,6 +15,8 @@ MAX_HISTORY_ITEMS = 20
 WINDOW_HOME = 10000
 WINDOW_SEARCH = 10025
 WINDOW_SEARCH_RESULTS = 1121
+WINDOW_SEARCH_RESULTS_ID = 10000 + WINDOW_SEARCH_RESULTS
+SEARCH_STACK_IDS = (27015, 27016, 27017, 27018, 27019, 27021)
 
 ADDON_DATA = xbmcvfs.translatePath(
     "special://profile/addon_data/script.fentastic.helper/"
@@ -20,6 +24,52 @@ ADDON_DATA = xbmcvfs.translatePath(
 DB_PATH = xbmcvfs.translatePath(
     "special://profile/addon_data/script.fentastic.helper/spath_cache.db"
 )
+
+
+def refresh_redlight_search_mode():
+    from modules.redlight_search import refresh_search_mode
+
+    refresh_search_mode()
+
+
+def set_umbrella_search_urls(query):
+    from modules.umbrella_search import native_urls
+
+    urls = native_urls(query)
+    for name in ("SearchUmbrellaAnimeURL", "SearchUmbrellaPeopleURL"):
+        if name in urls:
+            xbmc.executebuiltin(f"Skin.SetString({name},{quoted_skin_string(urls[name])})")
+        else:
+            xbmc.executebuiltin(f"Skin.Reset({name})")
+
+
+def set_seren_search_args(query):
+    # Seren decodes once in parse_qsl and again in deconstruct_action_args.
+    # JSON strings preserve literal % escapes, numbers, and punctuation.
+    if query:
+        encoded = quote(quote(json.dumps(query), safe=""), safe="")
+        xbmc.executebuiltin(f"Skin.SetString(SearchSerenEncoded,{encoded})")
+    else:
+        xbmc.executebuiltin("Skin.Reset(SearchSerenEncoded)")
+
+
+def set_prism_search_args(query):
+    # Prism decodes the outer URL and then its JSON payload. A dictionary
+    # also avoids Prism's special handling of literal "None" and "null".
+    if query:
+        encoded = quote(quote(json.dumps({"query": query}), safe=""), safe="")
+        xbmc.executebuiltin(f"Skin.SetString(SearchPrismEncoded,{encoded})")
+    else:
+        xbmc.executebuiltin("Skin.Reset(SearchPrismEncoded)")
+
+
+def clear_search_stacks():
+    # These properties belong to Search Results, not the home widgets.
+    for list_id in SEARCH_STACK_IDS:
+        for suffix in ("path", "label"):
+            xbmc.executebuiltin(
+                f"ClearProperty(fentastic.{list_id}.{suffix},{WINDOW_SEARCH_RESULTS})"
+            )
 
 
 class SPaths:
@@ -88,7 +138,7 @@ class SPaths:
             slot = i + 1
             if i < len(labels):
                 xbmc.executebuiltin(
-                    f"Skin.SetString(SearchHistory.{slot},{labels[i]})"
+                    f"Skin.SetString(SearchHistory.{slot},{quoted_skin_string(labels[i])})"
                 )
             else:
                 xbmc.executebuiltin(f"Skin.Reset(SearchHistory.{slot})")
@@ -101,6 +151,7 @@ class SPaths:
     # SEARCH TOOLS
     # -----------------------------------------------------------------
     def open_search_window(self):
+        refresh_redlight_search_mode()
         # Only the Open Search Window behavior restores the latest search.
         # Other search behaviors retain their existing handling.
         restore_last = (
@@ -111,14 +162,18 @@ class SPaths:
         self.apply_search_history_to_skin(rows)
         latest = rows[0][1].strip() if restore_last and rows else ''
 
+        clear_search_stacks()
         xbmc.executebuiltin('Skin.Reset(SearchInput)')
         xbmc.executebuiltin('Skin.Reset(SearchInputEncoded)')
-        xbmc.executebuiltin('Skin.SetString(SearchInputTraktEncoded,none)')
+        xbmc.executebuiltin('Skin.Reset(SearchInputTraktEncoded)')
         xbmc.executebuiltin('ClearProperty(fentastic.results,1121)')
 
+        set_umbrella_search_urls(latest)
+        set_seren_search_args(latest)
+        set_prism_search_args(latest)
         if latest:
             encoded = quote(latest)
-            xbmc.executebuiltin(f'Skin.SetString(SearchInput,{latest})')
+            xbmc.executebuiltin(f'Skin.SetString(SearchInput,{quoted_skin_string(latest)})')
             xbmc.executebuiltin(f'Skin.SetString(SearchInputEncoded,{encoded})')
             xbmc.executebuiltin(f'Skin.SetString(SearchInputTraktEncoded,{encoded})')
             xbmc.executebuiltin('SetProperty(fentastic.results,1,1121)')
@@ -167,10 +222,18 @@ class SPaths:
                 return
 
         search_term = search_term.strip()
+        refresh_redlight_search_mode()
         encoded = quote(search_term)
 
+        # Reset any preview belonging to the previous search before changing its query.
+        clear_search_stacks()
+
+        set_umbrella_search_urls(search_term)
+        set_seren_search_args(search_term)
+        set_prism_search_args(search_term)
+
         # Set search strings FIRST
-        xbmc.executebuiltin(f"Skin.SetString(SearchInput,{search_term})")
+        xbmc.executebuiltin(f"Skin.SetString(SearchInput,{quoted_skin_string(search_term)})")
         xbmc.executebuiltin(f"Skin.SetString(SearchInputEncoded,{encoded})")
         xbmc.executebuiltin(f"Skin.SetString(SearchInputTraktEncoded,{encoded})")
 
@@ -178,7 +241,7 @@ class SPaths:
         xbmc.executebuiltin("Skin.SetString(SearchBusy,1)")
 
         # Open results window if needed
-        if xbmcgui.getCurrentWindowId() != WINDOW_SEARCH_RESULTS:
+        if xbmcgui.getCurrentWindowId() not in (WINDOW_SEARCH_RESULTS, WINDOW_SEARCH_RESULTS_ID):
             xbmc.executebuiltin(f"ActivateWindow({WINDOW_SEARCH_RESULTS})")
             xbmc.sleep(150)
 
@@ -194,10 +257,18 @@ class SPaths:
         # Wait for widgets to settle
         xbmc.executebuiltin("Skin.Reset(SearchBusy)")
 
-    def re_search(self):
+    def re_search(self, slot=None):
         term = ""
+        # Pass the fixed numeric slot, not punctuation-sensitive raw text.
+        if slot is not None:
+            if not str(slot).isdigit() or not 1 <= int(slot) <= MAX_HISTORY_ITEMS:
+                return
+            term = xbmc.getInfoLabel("Skin.String(SearchHistory.%d)" % int(slot))
+            if term:
+                self.search_input(term)
+            return
 
-        # RunScript arguments are comma-separated
+        # Legacy RunScript arguments are comma-separated
         for arg in sys.argv:
             if arg.startswith("query="):
                 term = arg.replace("query=", "", 1)
@@ -218,17 +289,26 @@ class SPaths:
                 break
 
         if not query:
+            # Read the selected label directly, so commas, quotes and ampersands
+            # never pass through Kodi's builtin argument parser.
+            query = xbmc.getInfoLabel('Container(9000).ListItem.Label')
+        if not query:
             xbmc.log('FENtastic+: search_from_history called with empty query', xbmc.LOGWARNING)
             return
 
         self.search_input(query)
         
     def run_last_search(self):
+        refresh_redlight_search_mode()
         search_term = xbmc.getInfoLabel('Skin.String(SearchInput)')
 
         if not search_term:
             xbmc.executebuiltin('RunScript(script.fentastic.helper,mode=search_input)')
             return
+
+        set_umbrella_search_urls(search_term)
+        set_seren_search_args(search_term)
+        set_prism_search_args(search_term)
 
         # Reopen the search results window using the existing SearchInput/SearchInputEncoded
         xbmc.executebuiltin('ActivateWindow(1121)')
@@ -241,6 +321,8 @@ class SPaths:
             ('3', 'POV', 'plugin.video.pov'),
             ('4', 'The Gears', 'plugin.video.gears'),
             ('5', 'Red Light', 'plugin.video.redlight'),
+            ('6', 'Seren', 'plugin.video.seren'),
+            ('7', 'Prism', 'plugin.video.prism'),
         ]
 
         installed = [
@@ -285,6 +367,9 @@ class SPaths:
         if provider_id == current:
             return
 
+        # Clear the previous provider’s list paths before switching.
+        clear_search_stacks()
+
         # Set provider
         xbmc.executebuiltin(
             'Skin.SetString(current_search_provider,{0})'
@@ -304,13 +389,18 @@ class SPaths:
             return
 
         self.clear_all()
+        clear_search_stacks()
         self.apply_search_history_to_skin([])
 
         xbmc.executebuiltin("ClearProperty(fentastic.results,1121)")
         xbmc.executebuiltin("Skin.SetString(SearchHistoryCount,0)")
         xbmc.executebuiltin("Skin.Reset(SearchInput)")
         xbmc.executebuiltin("Skin.Reset(SearchInputEncoded)")
-        xbmc.executebuiltin("Skin.SetString(SearchInputTraktEncoded,none)")
+        xbmc.executebuiltin("Skin.Reset(SearchInputTraktEncoded)")
+
+        set_umbrella_search_urls("")
+        set_seren_search_args("")
+        set_prism_search_args("")
 
         # Exit search UI entirely
         xbmc.executebuiltin("ActivateWindow(home)")

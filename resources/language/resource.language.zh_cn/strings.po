@@ -1,0 +1,32 @@
+# Kodi Media Center language file
+msgid ""
+msgstr ""
+"Project-Id-Version: FENtastic Plus Helper\n"
+"Language: zh_cn\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Trakt Search"
+msgstr "Trakt 搜索"
+
+msgctxt "#32001"
+msgid "Trakt Client ID"
+msgstr "Trakt 客户端 ID"
+
+msgctxt "#32002"
+msgid "Enter your own Trakt API application Client ID (not the Client Secret or access token). This enables updated Red Light list searches in FENtastic Plus. Leave blank to use Red Light's native search."
+msgstr "输入您自己的 Trakt API 应用的客户端 ID（不是客户端密钥或访问令牌）。这会启用 FENtastic Plus 中更新后的 Red Light 列表搜索。留空即可使用 Red Light 原生搜索。"
+
+msgctxt "#32003"
+msgid "TMDb Search"
+msgstr "TMDb 搜索"
+
+msgctxt "#32004"
+msgid "TMDb API Key"
+msgstr "TMDb API 密钥"
+
+msgctxt "#32005"
+msgid "Enter your own TMDb API key for Umbrella keyword search and TMDb Helper anime search. If a personal API key is already configured in Umbrella, its keyword search can use that instead. TMDb Helper anime search uses this helper setting. Seren Collections, Anime and Keywords also use this field unless a personal TMDb key is already configured in Seren. Prism Collections and Keywords also use this field unless a personal TMDb key is already configured in Prism. Other search widgets do not require this key."
+msgstr "输入您自己的 TMDb API 密钥，用于 Umbrella 的关键词搜索和 TMDb Helper 的动漫搜索。Umbrella 已配置个人密钥时可使用自己的密钥；TMDb Helper 使用此设置。Seren 的合集、动漫和关键词以及 Prism 的合集和关键词在未配置各自的个人密钥时使用此密钥。其他搜索小组件不需要此密钥。"

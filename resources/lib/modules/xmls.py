@@ -218,14 +218,14 @@ topbar_custom_menu_xml_start = '\
 <?xml version="1.0" encoding="UTF-8"?>\
 \n<includes>\
 \n\t<include name="FENtasticTopBarCustomMenuButton">\
-\n\t\t<include content="IconButton">\
+\n\t\t<include content="CustomShortcutIconButton">\
 \n\t\t\t<param name="control_id" value="811"/>\
 \n\t\t\t<param name="onclick" value="ActivateWindow(1170)"/>\
-\n\t\t\t<param name="icon" value="{topbar_icon}"/>\
 \n\t\t\t<param name="label" value="$INFO[Skin.String(TopBarCustomMenuLabel)]"/>\
 \n\t\t\t<param name="visible" value="Skin.HasSetting(Enable.TopBarCustomMenu)"/>\
 \n\t\t</include>\
 \n\t</include>\
+\n{radio_artwork}\
 \n\t<include name="TopBarCustomMenuItems">'
 
 topbar_custom_menu_xml_body = '\

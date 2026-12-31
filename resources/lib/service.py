@@ -1,4 +1,5 @@
 import xbmc, xbmcgui
+import re
 from threading import Thread
 from queue import Queue, Empty
 from time import monotonic
@@ -28,7 +29,7 @@ class RatingsService(xbmc.Monitor):
     def __init__(self):
         xbmc.Monitor.__init__(self)
         self.mdblist_api = MDbListAPI
-        self.last_set_imdb_id = None
+        self.last_set_lookup = None
         self.last_context = None
         self.pending = None
         self.results = Queue()
@@ -38,6 +39,7 @@ class RatingsService(xbmc.Monitor):
         self.retry_after = 0
         self.paused = False
         self.last_confluence_diagnostic = None
+        self.last_lookup_diagnostic = None
         self.window = xbmcgui.Window
         self.get_window_id = xbmcgui.getCurrentWindowId
         self.get_infolabel = xbmc.getInfoLabel
@@ -53,6 +55,7 @@ class RatingsService(xbmc.Monitor):
                 logger("###FENtastic: Device is Awake, RESUMING Ratings Service", 1)
 
     def listitem_monitor(self):
+        self.window(10000).setProperty("fentastic.rating_tmdb_ready", "true")
         while not self.abortRequested():
             if self.paused:
                 self.waitForAbort(2)
@@ -67,7 +70,7 @@ class RatingsService(xbmc.Monitor):
                 self.cache_api_key = api_key
                 self.cache_generation = generation
                 self.last_context = None
-                self.last_set_imdb_id = None
+                self.last_set_lookup = None
                 self.retry_after = 0
             if not api_key:
                 self.waitForAbort(10)
@@ -96,30 +99,51 @@ class RatingsService(xbmc.Monitor):
             # Home container. Do not block their ratings on a scrolling flag
             # which can remain set even when the selected item is stationary.
             focused_row = self.confluence_focused_row(window, window_id) if confluence_home else None
+            prefer_tmdb_marker = False
             if focused_row is not None:
-                imdb_id = self.confluence_imdb_id(focused_row, window)
+                lookup = self.lookup_ids(("Container(%d).ListItem." % focused_row, "ListItem."))
+                if not lookup[0]:
+                    # A tag-only IMDb ID can be used for the request, but the
+                    # skin must match a visible identity to show the result.
+                    prefer_tmdb_marker = bool(lookup[2])
+                    lookup = (self.confluence_imdb_id(focused_row, window), lookup[1], lookup[2])
             elif confluence_home:
-                # A selector, category, main menu or shortcut is focused.
-                # Clear Home media ratings rather than reuse a previous item.
-                imdb_id = ""
+                # No media row is focused.
+                lookup = ("", "", "")
             else:
                 if self.get_visibility("Container.Scrolling"):
                     self.waitForAbort(0.2)
                     continue
-                imdb_id = self.get_infolabel("ListItem.IMDBNumber")
-            context = (window_id, api_key, imdb_id, generation)
+                lookup = self.lookup_ids(("ListItem.",))
+            imdb_id, media_type, tmdb_id = lookup
+            marker = tmdb_id if prefer_tmdb_marker else imdb_id or tmdb_id
+            marker_type = "imdb" if imdb_id and not prefer_tmdb_marker else media_type
+            # Log only public title metadata, never the API key or plugin URL.
+            prefix = "Container(%d).ListItem." % focused_row if focused_row is not None else "ListItem."
+            dbtype = self.read_label(prefix + "DBtype")
+            title = self.read_label(prefix + "Title") or self.read_label(prefix + "Label")
+            diagnostic = (window_id, title, dbtype, lookup)
+            if diagnostic != self.last_lookup_diagnostic:
+                self.last_lookup_diagnostic = diagnostic
+                if dbtype.lower() in ("movie", "tvshow", "season", "episode"):
+                    logger("###FENtastic: MDBList focus title=%r type=%s imdb=%s tmdb=%s lookup_type=%s" %
+                           (title, dbtype, imdb_id or "missing", tmdb_id or "missing",
+                            media_type or "none"), xbmc.LOGDEBUG)
+                    if not marker:
+                        logger("###FENtastic: MDBList no usable ID; native rating fallback", xbmc.LOGDEBUG)
+            context = (window_id, api_key, lookup, generation)
             if context != self.last_context:
                 self.last_context = context
-                self.last_set_imdb_id = None
+                self.last_set_lookup = None
                 self.retry_after = monotonic() + 0.2 if focused_row is not None else 0
                 self.apply_ratings(window, {})
-            diagnostic = (focused_row, imdb_id) if (focused_row is not None and
+            diagnostic = (focused_row, lookup) if (focused_row is not None and
                           self.get_visibility("Skin.HasSetting(ratings.info.mdblist)")) else None
             if diagnostic != self.last_confluence_diagnostic:
                 self.last_confluence_diagnostic = diagnostic
                 if diagnostic:
-                    logger("###FENtastic: Confluence MDBList row %d, IMDb ID %s" %
-                           (focused_row, "available" if imdb_id else "missing"), xbmc.LOGDEBUG)
+                    logger("###FENtastic: Confluence MDBList row %d, lookup ID %s" %
+                           (focused_row, "available" if marker else "missing"), xbmc.LOGDEBUG)
 
             # Only the monitor publishes ratings to the currently focused item.
             try:
@@ -128,33 +152,45 @@ class RatingsService(xbmc.Monitor):
                 pass
             else:
                 self.pending = None
-                if request[1] == api_key and request[3] == generation and result:
+                if (request[1] == api_key and request[3] == generation and
+                        self.has_provider_ratings(result)):
                     self.ratings_cache[request[2]] = result
                     self.ratings_cache.move_to_end(request[2])
                     if len(self.ratings_cache) > 128:
                         self.ratings_cache.popitem(last=False)
                 if request == context:
+                    providers = ",".join(k for k in ("metascore", "tomatoMeter", "tomatoUserMeter",
+                                            "imdbRating", "popularRating", "tmdbRating") if result.get(k))
+                    logger("###FENtastic: MDBList lookup complete imdb=%s tmdb=%s providers=%s marker=%s:%s" %
+                           (imdb_id or "missing", tmdb_id or "missing", providers or "none",
+                            marker_type or "none", marker or "none"), xbmc.LOGDEBUG)
                     if result:
-                        self.apply_ratings(window, result, imdb_id)
-                        self.last_set_imdb_id = imdb_id
+                        self.apply_ratings(window, result, marker, marker_type)
+                        self.last_set_lookup = lookup
                     else:
+                        # A completed empty or failed lookup may use the native rating.
+                        # Keep the retry behavior for temporary failures.
+                        self.apply_ratings(window, {}, marker, marker_type)
                         self.retry_after = monotonic() + 30
                     if focused_row is not None and self.get_visibility("Skin.HasSetting(ratings.info.mdblist)"):
                         logger("###FENtastic: Confluence MDBList result: %s" %
                                ("ratings returned" if self.has_provider_ratings(result) else "no provider ratings"),
                                xbmc.LOGDEBUG)
 
-            # ReloadSkin may recreate Home and clear its properties without
-            # changing the focused IMDb ID. Restore the cached publication.
-            needs_publish = (imdb_id != self.last_set_imdb_id or
-                             (focused_row is not None and
-                              window.getProperty("fentastic.rating_item") != imdb_id))
-            if imdb_id and imdb_id.startswith("tt") and needs_publish:
-                cached = self.ratings_cache.get(imdb_id)
+            # ReloadSkin may recreate a window without changing the focused
+            # IMDb ID. Restore its completed publication from the cache.
+            marker_property = self.marker_property(marker_type)
+            needs_publish = (lookup != self.last_set_lookup or
+                             window.getProperty(marker_property) != marker)
+            if marker and needs_publish:
+                cached = self.ratings_cache.get(lookup)
                 if cached:
-                    self.ratings_cache.move_to_end(imdb_id)
-                    self.apply_ratings(window, cached, imdb_id)
-                    self.last_set_imdb_id = imdb_id
+                    self.ratings_cache.move_to_end(lookup)
+                    self.apply_ratings(window, cached, marker, marker_type)
+                    logger("###FENtastic: MDBList memory cache hit imdb=%s tmdb=%s ratings=%s" %
+                           (imdb_id or "missing", tmdb_id or "missing",
+                            "yes" if self.has_provider_ratings(cached) else "no"), xbmc.LOGDEBUG)
+                    self.last_set_lookup = lookup
                     if focused_row is not None and self.get_visibility("Skin.HasSetting(ratings.info.mdblist)"):
                         logger("###FENtastic: Confluence MDBList cache: %s" %
                                ("ratings published" if self.has_provider_ratings(cached) else "no provider ratings"),
@@ -180,13 +216,44 @@ class RatingsService(xbmc.Monitor):
         return next((row for row in (8110, 8122)
                      if self.get_visibility("Control.HasFocus(%d)" % row)), None)
 
+    def read_label(self, label):
+        try:
+            value = self.get_infolabel(label)
+        except (RuntimeError, SystemError, AttributeError, TypeError):
+            return ""
+        return value if isinstance(value, str) else ""
+
+    def lookup_ids(self, prefixes):
+        imdb_id = ""
+        tmdb_id = ""
+        media_type = ""
+        for prefix in prefixes:
+            if not imdb_id:
+                for field in ("IMDBNumber", "UniqueID(imdb)"):
+                    value = self.read_label(prefix + field)
+                    if re.fullmatch(r"tt[0-9]+", value or ""):
+                        imdb_id = value
+                        break
+            # Do not confuse season or episode TMDb IDs with a show ID.
+            kind = {"movie": "movie", "tvshow": "show"}.get(
+                self.read_label(prefix + "DBtype").lower())
+            if kind and not media_type:
+                media_type = kind
+            if kind and not tmdb_id:
+                for field in ("UniqueID(tmdb)", "Property(tmdb_id)", "Property(tmdbid)"):
+                    value = self.read_label(prefix + field)
+                    if re.fullmatch(r"[1-9][0-9]*", value or ""):
+                        tmdb_id, media_type = value, kind
+                        break
+        return imdb_id, media_type, tmdb_id
+
     def confluence_imdb_id(self, row, window):
         # Use the native row's ID when possible, then try the focused ListItem.
         # Some add-ons attach the IMDb ID only to the native video info tag.
         for prefix in ("Container(%d).ListItem." % row, "ListItem."):
             for field in ("IMDBNumber", "UniqueID(imdb)"):
-                imdb_id = self.get_infolabel(prefix + field)
-                if imdb_id and imdb_id.startswith("tt"):
+                imdb_id = self.read_label(prefix + field)
+                if re.fullmatch(r"tt[0-9]+", imdb_id or ""):
                     return imdb_id
         try:
             item = window.getControl(row).getSelectedItem()
@@ -196,7 +263,7 @@ class RatingsService(xbmc.Monitor):
         for getter, args in (("getUniqueID", ("imdb",)), ("getIMDBNumber", ())):
             try:
                 imdb_id = getattr(tag, getter)(*args)
-                if isinstance(imdb_id, str) and imdb_id.startswith("tt"):
+                if isinstance(imdb_id, str) and re.fullmatch(r"tt[0-9]+", imdb_id):
                     return imdb_id
             except (AttributeError, RuntimeError, SystemError, TypeError):
                 pass
@@ -207,18 +274,27 @@ class RatingsService(xbmc.Monitor):
         return any(result.get(k) for k in ("metascore", "tomatoMeter", "tomatoUserMeter",
                                            "imdbRating", "popularRating", "tmdbRating"))
 
-    def apply_ratings(self, window, result, imdb_id=""):
-        # Clear the publication marker before changing ratings. The marker
-        # lets the monitor restore cached Home ratings after a skin reload.
-        identity = imdb_id if result else ""
-        if window.getProperty("fentastic.rating_item"):
-            window.clearProperty("fentastic.rating_item")
+    @staticmethod
+    def marker_property(media_type):
+        if media_type == "movie":
+            return "fentastic.rating_tmdb_movie"
+        if media_type == "show":
+            return "fentastic.rating_tmdb_show"
+        return "fentastic.rating_item"
+
+    def apply_ratings(self, window, result, identity="", media_type=""):
+        # Invalidate all markers before replacing the ratings. Preserve the
+        # pre-TMDb publication contract for IMDb items, including empty results.
+        for key in ("fentastic.rating_item", "fentastic.rating_tmdb_movie",
+                    "fentastic.rating_tmdb_show", "fentastic.rating_media_type"):
+            if window.getProperty(key):
+                window.clearProperty(key)
         for key, value in {**empty_ratings, **result}.items():
             property_name = "fentastic.%s" % key
             if window.getProperty(property_name) != value:
                 window.setProperty(property_name, value)
         if identity:
-            window.setProperty("fentastic.rating_item", identity)
+            window.setProperty(self.marker_property(media_type), identity)
 
     def set_ratings(self, context):
         api = None
@@ -227,9 +303,11 @@ class RatingsService(xbmc.Monitor):
             if context[3] != self.window(10000).getProperty(CACHE_INVALIDATION):
                 return
             api = self.mdblist_api()
-            result = api.fetch_info({"imdb_id": context[2]}, context[1]) or {}
-        except Exception:
-            logger("###FENtastic: Ratings request failed", 2)
+            imdb_id, media_type, tmdb_id = context[2]
+            result = api.fetch_info({"imdb_id": imdb_id, "tmdb_id": tmdb_id,
+                                     "media_type": media_type}, context[1]) or {}
+        except Exception as exc:
+            logger("###FENtastic: Ratings request failed (%s)" % type(exc).__name__, 2)
         finally:
             try:
                 if api is not None:
@@ -240,7 +318,7 @@ class RatingsService(xbmc.Monitor):
                 self.results.put((context, result))
 
 
-logger("###FENtastic: Ratings Service Started", 1)
+logger("###FENtastic: Ratings Service Started (MDBList current API, TMDb first)", 1)
 ratings_service = RatingsService()
 try:
     Thread(target=monitor_tab_delay, args=(xbmc.Monitor(),), daemon=True).start()
@@ -251,5 +329,8 @@ try:
     Thread(target=monitor_confluence_widgets, args=(xbmc.Monitor(),), daemon=True).start()
 except (ImportError, RuntimeError):
     logger("###FENtastic: Confluence widget selector could not start", 2)
-ratings_service.listitem_monitor()
-logger("###FENtastic: RatingsService Finished", 1)
+try:
+    ratings_service.listitem_monitor()
+finally:
+    ratings_service.window(10000).clearProperty("fentastic.rating_tmdb_ready")
+    logger("###FENtastic: RatingsService Finished", 1)

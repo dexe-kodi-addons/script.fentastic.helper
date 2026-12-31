@@ -75,6 +75,22 @@ def routing():
         with closing(CPaths(_get("cpath_setting"))) as cpaths:
             return cpaths.manage_main_menu_path()
 
+    if mode == "choose_text_appearance":
+        from modules.text_appearance import choose
+        return choose(_get("setting"))
+
+    if mode == "request_skin_reload":
+        from modules.skin_reload import request_skin_reload
+        return request_skin_reload()
+
+    if mode == "flush_skin_reload":
+        from modules.skin_reload import flush_after_settings
+        return flush_after_settings()
+
+    if mode == "choose_confluence_menu_setting":
+        from modules.confluence_menu_style import choose
+        return choose(_get("setting"))
+
     if mode == "manage_confluence_shortcuts":
         from modules.confluence_shortcuts import manage
         return manage()
@@ -143,6 +159,26 @@ def routing():
             xbmc.executebuiltin("ActivateWindow(1150)")
         return
 
+    if mode in ("configure_umbrella_keyword_search", "configure_tmdb_search"):
+        from modules.umbrella_search import configure
+
+        return configure()
+
+    if mode == "seren_manual_search":
+        from modules.seren_search import manual_search
+
+        return manual_search(_get("category"))
+
+    if mode == "prism_manual_search":
+        from modules.prism_search import manual_search
+
+        return manual_search(_get("category"))
+
+    if mode == "configure_redlight_trakt_search":
+        from modules.redlight_search import configure
+
+        return configure()
+
     if mode == "search_input":
         from modules.search_utils import SPaths
 
@@ -159,7 +195,7 @@ def routing():
         from modules.search_utils import SPaths
 
         with closing(SPaths()) as search:
-            return search.re_search()
+            return search.re_search(_get("slot"))
 
     if mode == "open_search_window":
         from modules.search_utils import SPaths
@@ -252,6 +288,10 @@ def routing():
     if mode in ("choose_animated_theme", "cycle_animation_brightness"):
         from modules.animated_themes import choose_theme, cycle_brightness
         return choose_theme() if mode == "choose_animated_theme" else cycle_brightness()
+
+    if mode == "set_icons_only_logo":
+        from modules.custom_actions import set_icons_only_logo
+        return set_icons_only_logo()
 
     if mode == "set_image_logo":
         from modules.custom_actions import set_image_logo

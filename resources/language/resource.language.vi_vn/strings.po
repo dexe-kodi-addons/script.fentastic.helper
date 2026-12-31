@@ -1,0 +1,32 @@
+# Kodi Media Center language file
+msgid ""
+msgstr ""
+"Project-Id-Version: FENtastic Plus Helper\n"
+"Language: vi_vn\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Trakt Search"
+msgstr "Tìm kiếm Trakt"
+
+msgctxt "#32001"
+msgid "Trakt Client ID"
+msgstr "ID máy khách Trakt"
+
+msgctxt "#32002"
+msgid "Enter your own Trakt API application Client ID (not the Client Secret or access token). This enables updated Red Light list searches in FENtastic Plus. Leave blank to use Red Light's native search."
+msgstr "Nhập ID máy khách của ứng dụng Trakt API của riêng bạn (không phải mật khẩu bí mật máy khách hoặc mã truy cập). Thao tác này bật tìm kiếm danh sách Red Light đã cập nhật trong FENtastic Plus. Để trống để sử dụng tìm kiếm tích hợp của Red Light."
+
+msgctxt "#32003"
+msgid "TMDb Search"
+msgstr "Tìm kiếm TMDb"
+
+msgctxt "#32004"
+msgid "TMDb API Key"
+msgstr "Khóa API TMDb"
+
+msgctxt "#32005"
+msgid "Enter your own TMDb API key for Umbrella keyword search and TMDb Helper anime search. If a personal API key is already configured in Umbrella, its keyword search can use that instead. TMDb Helper anime search uses this helper setting. Seren Collections, Anime and Keywords also use this field unless a personal TMDb key is already configured in Seren. Prism Collections and Keywords also use this field unless a personal TMDb key is already configured in Prism. Other search widgets do not require this key."
+msgstr "Nhập khóa API TMDb của bạn để tìm từ khóa trong Umbrella và anime trong TMDb Helper. Umbrella có thể sử dụng khóa riêng nếu đã cấu hình; TMDb Helper sử dụng cài đặt này. Bộ sưu tập, anime và từ khóa của Seren, cùng bộ sưu tập và từ khóa của Prism sử dụng khóa này nếu chưa có khóa riêng. Các widget tìm kiếm khác không cần khóa này."

@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import xbmc, xbmcaddon, xbmcgui, xbmcvfs
 import xml.etree.ElementTree as ET
+from modules.skin_reload import in_skin_settings, queue_skin_color, request_skin_reload
 
 
 
@@ -13,8 +14,8 @@ dialog          = xbmcgui.Dialog()
 addon_id        = xbmcaddon.Addon().getAddonInfo('id')
 addon           = xbmcaddon.Addon(addon_id)
 addon_info      = addon.getAddonInfo
-addon_icon      = translatePath('special://home/addons/script.fentastic.helper/resources/icon.png')
 addon_path      = translatePath(addon_info('path'))
+addon_icon      = os.path.join(addon_path, 'resources', 'icon.png')
 home            = translatePath('special://home/')
 addon_data      = translatePath('special://profile/addon_data/')
 addons_path     = os.path.join(home, 'addons/')
@@ -73,6 +74,7 @@ def modify_keymap():
 # Select artwork (None, bundled images or custom files)
 # -------------------------------------------------
 ARTWORK_NONE = "None"
+ARTWORK_DEFAULT = "Default"
 ARTWORK_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
 
 
@@ -104,7 +106,7 @@ def _artwork_listitem(label, image):
     return item
 
 
-def _choose_artwork(dialog_title, default_dir, last_dir):
+def _choose_artwork(dialog_title, default_dir, last_dir, default_entry=None):
     """Show None first in every folder, with thumbnails and external browsing."""
     bundled_last = _bundled_artwork_path(last_dir, default_dir)
     current_dir = _artwork_directory(bundled_last or default_dir)
@@ -115,6 +117,9 @@ def _choose_artwork(dialog_title, default_dir, last_dir):
             (ARTWORK_NONE, "none", None, "DefaultAddonNone.png"),
             ("Browse...", "browse", None, "DefaultAddSource.png"),
         ]
+        if default_entry:
+            default_label, default_image = default_entry
+            entries.insert(0, (default_label, "default", None, default_image))
         if current_dir != default_dir:
             parent_dir = current_dir.rstrip("/").rsplit("/", 1)[0] + "/"
             entries.append(("..", "folder", parent_dir, "DefaultFolderBack.png"))
@@ -127,6 +132,8 @@ def _choose_artwork(dialog_title, default_dir, last_dir):
         for filename in sorted(files, key=str.casefold):
             if filename.lower().endswith(ARTWORK_EXTENSIONS):
                 path = current_dir + filename
+                if default_entry and path == default_entry[1]:
+                    continue
                 entries.append((filename, "image", path, path))
 
         items = [_artwork_listitem(label, image) for label, _, _, image in entries]
@@ -136,6 +143,8 @@ def _choose_artwork(dialog_title, default_dir, last_dir):
         _, action, path, _ = entries[choice]
         if action == "none":
             return ARTWORK_NONE
+        if action == "default":
+            return ARTWORK_DEFAULT
         if action == "folder":
             current_dir = path
             continue
@@ -151,14 +160,14 @@ def _choose_artwork(dialog_title, default_dir, last_dir):
         # Cancelling the browser returns to the artwork chooser.
 
 
-def _set_artwork(skin_string, last_dir_string, dialog_title, default_dir):
+def _set_artwork(skin_string, last_dir_string, dialog_title, default_dir, default_entry=None):
     last_dir = xbmc.getInfoLabel(f"Skin.String({last_dir_string})")
-    image_file = _choose_artwork(dialog_title, default_dir, last_dir)
+    image_file = _choose_artwork(dialog_title, default_dir, last_dir, default_entry)
     if image_file is None:
         return
-    if image_file == ARTWORK_NONE:
-        # An empty string would reactivate the skin's default artwork.
-        xbmc.executebuiltin(f"Skin.SetString({skin_string},{ARTWORK_NONE})")
+    if image_file in (ARTWORK_NONE, ARTWORK_DEFAULT):
+        # None is explicit, while Default activates the layout's own default artwork.
+        xbmc.executebuiltin(f"Skin.SetString({skin_string},{image_file})", True)
         return
 
     # Store bundled paths portably; preserve custom local or network paths.
@@ -169,8 +178,16 @@ def _set_artwork(skin_string, last_dir_string, dialog_title, default_dir):
     else:
         folder = _artwork_directory(os.path.dirname(stored_path))
 
-    xbmc.executebuiltin(f"Skin.SetString({last_dir_string},{folder})")
-    xbmc.executebuiltin(f"Skin.SetString({skin_string},{stored_path})")
+    if default_entry:
+        # Keep file path arguments literal, including commas and quotes.
+        def set_path(name, value):
+            safe = value.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '')
+            xbmc.executebuiltin('Skin.SetString(%s,"%s")' % (name, safe), True)
+        set_path(last_dir_string, folder)
+        set_path(skin_string, stored_path)
+    else:
+        xbmc.executebuiltin(f"Skin.SetString({last_dir_string},{folder})")
+        xbmc.executebuiltin(f"Skin.SetString({skin_string},{stored_path})")
 
 
 def set_image(target="other"):
@@ -189,6 +206,14 @@ def set_image(target="other"):
 def set_image_logo():
     return _set_artwork("CustomLogo", "LastLogoDir", "Choose Custom Home Screen Logo",
                         "special://skin/extras/logos/")
+
+
+def set_icons_only_logo():
+    title = xbmc.getLocalizedString(31234) or "Choose Icons only menu logo"
+    default_label = xbmc.getLocalizedString(31235) or "Default (Kodi logo)"
+    return _set_artwork("IconsOnlyLogo", "LastIconsOnlyLogoDir", title,
+                        "special://skin/extras/logos/icons_only/",
+                        (default_label, "special://skin/extras/logos/icons_only/K-logo.png"))
 
 
 # -------------------------------------------------
@@ -243,7 +268,7 @@ def _get_color_option(color):
 	return None, None
 
 
-def set_skin_color(color=None, reload_skin=True, show_notification=False):
+def set_skin_color(color=None, reload_skin=True, show_notification=False, *, stage_only=False):
 	try:
             if not color:
                     color = xbmc.getInfoLabel('Skin.String(CurrentSkinColor)')
@@ -260,6 +285,15 @@ def set_skin_color(color=None, reload_skin=True, show_notification=False):
                     xbmc.log(f'FENtastic: Colour file not found {color_path}', xbmc.LOGERROR)
                     return False
 
+            if stage_only or in_skin_settings():
+                    xbmc.executebuiltin(f'Skin.SetString(CurrentSkinColor,{color_label})', True)
+                    queue_skin_color(color_filename)
+                    if reload_skin and not stage_only:
+                            request_skin_reload()
+                    if show_notification:
+                            dialog.notification('FENtastic Plus', f'{color_label} color selected', addon_icon, 3000)
+                    return True
+
             request = {'jsonrpc': '2.0', 'method': 'Settings.SetSettingValue', 'params': {'setting': 'lookandfeel.skincolors', 'value': color_filename}, 'id': 1}
 
             response = json.loads(xbmc.executeJSONRPC(json.dumps(request)))
@@ -274,7 +308,7 @@ def set_skin_color(color=None, reload_skin=True, show_notification=False):
                     xbmc.executebuiltin('ReloadSkin()')
 
             if show_notification:
-                    dialog.notification('FENtastic Plus', f'{color_label} colour applied', addon_icon, 3000)
+                    dialog.notification('FENtastic Plus', f'{color_label} color applied', addon_icon, 3000)
 
             return True
 
@@ -382,9 +416,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
-                    set_skin_color(color='FENtastic Plus', reload_skin=False, show_notification=False)
-                    xbmc.executebuiltin('ReloadSkin()')
-                    return True
+                    set_skin_color(color='FENtastic Plus', reload_skin=False, show_notification=False, stage_only=True)
 
 	elif lookfeel == 'hybrid':
 		xbmc.executebuiltin('Skin.Reset(CinemaLookFeel)')
@@ -410,9 +442,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
-                    set_skin_color(color='FENtastic Hybrid', reload_skin=False, show_notification=False)
-                    xbmc.executebuiltin('ReloadSkin()')
-                    return True
+                    set_skin_color(color='FENtastic Hybrid', reload_skin=False, show_notification=False, stage_only=True)
 
 	elif lookfeel == 'cinema':
 		if not keep_artwork:
@@ -431,9 +461,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(EstuaryLookFeel)')
 		
 		if not keep_color:
-                    set_skin_color(color='Monochrome', reload_skin=False, show_notification=False)
-                    xbmc.executebuiltin('ReloadSkin()')
-                    return True
+                    set_skin_color(color='Monochrome', reload_skin=False, show_notification=False, stage_only=True)
 	    
 	elif lookfeel == 'classic':
 		if not keep_artwork:
@@ -458,9 +486,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
-                    set_skin_color(color='Classic FENtastic', reload_skin=False, show_notification=False)
-                    xbmc.executebuiltin('ReloadSkin()')
-                    return True
+                    set_skin_color(color='Classic FENtastic', reload_skin=False, show_notification=False, stage_only=True)
 
 	elif lookfeel == 'estuary':
 		if not keep_artwork:
@@ -486,9 +512,7 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		xbmc.executebuiltin('Skin.Reset(CinemaDefaultEnabled)')
 
 		if not keep_color:
-                    set_skin_color(color='Estuary', reload_skin=False, show_notification=False)
-                    xbmc.executebuiltin('ReloadSkin()')
-                    return True
+                    set_skin_color(color='Estuary', reload_skin=False, show_notification=False, stage_only=True)
 
 
 	elif lookfeel == 'confluence':
@@ -507,11 +531,12 @@ def apply_lookfeel(lookfeel, keep_artwork=False, keep_color=False):
 		from modules.cpath_maker import invalidate_stacked_widgets
 		invalidate_stacked_widgets()
 		if not keep_color:
-			set_skin_color(color='Sapphire', reload_skin=False, show_notification=False)
+			set_skin_color(color='Sapphire', reload_skin=False, show_notification=False, stage_only=True)
 
-	# All successful choices, including Keep Current Color, must reload.
+	# All successful choices, including Keep Current Color, reload immediately.
+	# Consume any already queued settings in the same reload.
 	if lookfeel in valid_lookfeels:
-		xbmc.executebuiltin('ReloadSkin()')
+		request_skin_reload(immediate=True)
 		return True
 
 	xbmc.log(f'FENtastic: Invalid Look & Feel style {lookfeel}', xbmc.LOGERROR)

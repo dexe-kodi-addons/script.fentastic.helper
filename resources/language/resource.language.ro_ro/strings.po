@@ -1,0 +1,32 @@
+# Kodi Media Center language file
+msgid ""
+msgstr ""
+"Project-Id-Version: FENtastic Plus Helper\n"
+"Language: ro_ro\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Trakt Search"
+msgstr "Căutare Trakt"
+
+msgctxt "#32001"
+msgid "Trakt Client ID"
+msgstr "ID client Trakt"
+
+msgctxt "#32002"
+msgid "Enter your own Trakt API application Client ID (not the Client Secret or access token). This enables updated Red Light list searches in FENtastic Plus. Leave blank to use Red Light's native search."
+msgstr "Introdu ID-ul de client al propriei aplicații Trakt API (nu secretul clientului sau tokenul de acces). Activează căutarea actualizată în listele Red Light din FENtastic Plus. Lasă necompletat pentru căutarea nativă Red Light."
+
+msgctxt "#32003"
+msgid "TMDb Search"
+msgstr "Căutare TMDb"
+
+msgctxt "#32004"
+msgid "TMDb API Key"
+msgstr "Cheie API TMDb"
+
+msgctxt "#32005"
+msgid "Enter your own TMDb API key for Umbrella keyword search and TMDb Helper anime search. If a personal API key is already configured in Umbrella, its keyword search can use that instead. TMDb Helper anime search uses this helper setting. Seren Collections, Anime and Keywords also use this field unless a personal TMDb key is already configured in Seren. Prism Collections and Keywords also use this field unless a personal TMDb key is already configured in Prism. Other search widgets do not require this key."
+msgstr "Introdu propria cheie API TMDb pentru căutarea cuvintelor-cheie în Umbrella și a anime-urilor în TMDb Helper. Umbrella poate folosi cheia proprie dacă este configurată; TMDb Helper folosește această setare. Colecțiile, anime-urile și cuvintele-cheie din Seren și colecțiile și cuvintele-cheie din Prism folosesc această cheie dacă nu au una proprie. Alte widgeturi de căutare nu au nevoie de ea."

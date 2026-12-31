@@ -75,13 +75,18 @@ def _save(items):
 
 
 def snapshot_settings(data):
-    """Capture live shelf and menu visibility settings before Kodi flushes settings.xml."""
+    """Capture live shelf and menu settings before Kodi flushes settings.xml."""
     root = ET.fromstring(data)
     if root.tag != "settings":
         raise ValueError("Invalid skin settings XML")
 
     keys = {_key(slot, field).lower(): _key(slot, field)
             for slot in range(1, MAX_SHORTCUTS + 1) for field in FIELDS}
+    from modules.confluence_menu_style import SETTINGS, SHOW_ICONS_SETTING
+    keys.update({config[0].lower(): config[0] for config in SETTINGS.values()})
+    from modules.text_appearance import SETTINGS as TEXT_APPEARANCE_SETTINGS
+    keys.update({config[0].lower(): config[0] for config in TEXT_APPEARANCE_SETTINGS.values()})
+    keys.update({name.lower(): name for name in ("IconsOnlyLogo", "LastIconsOnlyLogoDir")})
     stored = {}
     for node in root.findall("setting"):
         key = node.get("id", "").lower()
@@ -115,8 +120,17 @@ def snapshot_settings(data):
     # The order managers use existing skin bools. Capture their live state
     # as well so a preset made immediately after OK includes the change.
     from modules.main_menu_order import MENU_VISIBILITY_SETTINGS
-    from modules.topbar_order import BAR_VISIBILITY_SETTINGS
-    bool_keys = set(MENU_VISIBILITY_SETTINGS.values()) | {setting for setting, _ in BAR_VISIBILITY_SETTINGS.values()}
+    from modules.topbar_order import VISIBILITY
+    bool_keys = set(MENU_VISIBILITY_SETTINGS.values())
+    # The current top-bar/floor ordering module uses visibility expressions,
+    # not the retired BAR_VISIBILITY_SETTINGS mapping. Snapshot the raw
+    # settings (including negated conditions such as HomeNoSearchButton),
+    # without treating dynamic playback conditions as persistent settings.
+    for condition in VISIBILITY.values():
+        match = re.fullmatch(r"!?Skin\.HasSetting\(([^)]+)\)", condition)
+        if match:
+            bool_keys.add(match.group(1))
+    bool_keys.add(SHOW_ICONS_SETTING)
     for setting in sorted(bool_keys):
         nodes = [node for node in root.findall("setting") if node.get("id", "").lower() == setting.lower()]
         value = "true" if xbmc.getCondVisibility("Skin.HasSetting(%s)" % setting) else "false"
@@ -260,11 +274,13 @@ def _choose_source(dialog):
 
 
 def _choose_icon(dialog, folder_state):
-    folder = folder_state.get("folder") or _get("fentastic.last_icon_folder")
+    from modules.menu_icons import ICON_ROOT, normalize_icon_path
+    folder = normalize_icon_path(folder_state.get("folder") or _get("fentastic.last_icon_folder"))
     if not folder or not xbmcvfs.exists(folder):
-        folder = "special://skin/extras/icons/"
+        folder = ICON_ROOT
     icon = dialog.browse(2, "Choose shelf item icon", "pictures", "|".join(IMAGE_EXTENSIONS), False, False, folder)
     if isinstance(icon, str) and icon.lower().endswith(IMAGE_EXTENSIONS):
+        icon = normalize_icon_path(icon)
         # Derive the containing directory without losing special:// or SMB URLs.
         parent = icon.replace("\\", "/").rsplit("/", 1)[0] + "/"
         folder_state["folder"] = parent

@@ -1,0 +1,32 @@
+# Kodi Media Center language file
+msgid ""
+msgstr ""
+"Project-Id-Version: FENtastic Plus Helper\n"
+"Language: fil\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Trakt Search"
+msgstr "Paghahanap sa Trakt"
+
+msgctxt "#32001"
+msgid "Trakt Client ID"
+msgstr "Trakt Client ID"
+
+msgctxt "#32002"
+msgid "Enter your own Trakt API application Client ID (not the Client Secret or access token). This enables updated Red Light list searches in FENtastic Plus. Leave blank to use Red Light's native search."
+msgstr "Ilagay ang sariling Client ID ng iyong Trakt API application (hindi ang Client Secret o access token). Pinapagana nito ang na-update na paghahanap sa mga listahan ng Red Light sa FENtastic Plus. Iwang blangko para sa native na paghahanap ng Red Light."
+
+msgctxt "#32003"
+msgid "TMDb Search"
+msgstr "Paghahanap sa TMDb"
+
+msgctxt "#32004"
+msgid "TMDb API Key"
+msgstr "TMDb API key"
+
+msgctxt "#32005"
+msgid "Enter your own TMDb API key for Umbrella keyword search and TMDb Helper anime search. If a personal API key is already configured in Umbrella, its keyword search can use that instead. TMDb Helper anime search uses this helper setting. Seren Collections, Anime and Keywords also use this field unless a personal TMDb key is already configured in Seren. Prism Collections and Keywords also use this field unless a personal TMDb key is already configured in Prism. Other search widgets do not require this key."
+msgstr "Ilagay ang sariling TMDb API key para sa keyword search ng Umbrella at anime search ng TMDb Helper. Maaaring gamitin ng Umbrella ang sariling key kung na-configure; ginagamit ng TMDb Helper ang setting na ito. Ang mga koleksiyon, anime at keyword ng Seren at mga koleksiyon at keyword ng Prism ay gumagamit nito kung walang sariling key. Hindi ito kailangan ng ibang search widget."

@@ -55,7 +55,7 @@ def select_management(heading, options, preselect=0, use_details=False):
     items = [xbmcgui.ListItem(label=item, offscreen=True) if isinstance(item, str) else item
              for item in options]
     try:
-        dialog = ManagementDialog("script-fentastic-management.xml",
+        dialog = ManagementDialog("Includes_ManagementDialog.xml",
                                   xbmcvfs.translatePath("special://home/addons/script.fentastic.helper/"),
                                   "Default", "1080i")
         dialog.heading, dialog.items, dialog.preselect = heading, items, preselect
