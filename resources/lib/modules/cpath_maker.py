@@ -39,7 +39,11 @@ def _atomic_replace_bytes(path, content):
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
             stream.flush()
-            os.fsync(stream.fileno())
+            # Some Kodi Python builds (notably Xbox/UWP) omit os.fsync.
+            # Preserve the flush, close and atomic replacement on those builds.
+            fsync = getattr(os, "fsync", None)
+            if callable(fsync):
+                fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):

@@ -6,6 +6,8 @@ import requests
 import json
 import re
 import uuid
+from queue import LifoQueue, Empty, Full
+from threading import Lock
 
 # logger = xbmc.log
 settings_path = xbmcvfs.translatePath(
@@ -24,22 +26,85 @@ def make_session(url="https://"):
     return session
 
 
+# Reuse HTTP connections without sharing any Session between concurrent
+# requests. A worker leases the Session exclusively until API.close().
+_session_pool = LifoQueue(maxsize=4)
+
+
+def acquire_session():
+    try:
+        return _session_pool.get_nowait()
+    except Empty:
+        return make_session()
+
+
+def release_session(session):
+    try:
+        _session_pool.put_nowait(session)
+    except Full:
+        session.close()
+
+
 api_url = "https://api.mdblist.com/%s/%s/%s/"
-session = make_session("https://")
+batch_url = "https://api.mdblist.com/%s/%s/"
+# Keep batches modest even when a user has unlimited widget lengths.
+BATCH_SIZE = 40
+batch_unavailable_until = {}
+
+
+class BatchUnavailable(Exception):
+    """The media batch endpoint is unavailable; use the single-title path."""
+
 # Versioned keys bypass earlier legacy/negative results without deleting the database.
 CACHE_VERSION = "api3"
 rate_limit_until = {}
+_rate_limit_lock = Lock()
 RATING_KEYS = ("metascore", "tomatoMeter", "tomatoUserMeter", "imdbRating", "popularRating", "tmdbRating")
 
 def lookup_log(message):
     xbmc.log("###FENtastic: MDBList " + message, xbmc.LOGDEBUG)
 
 
+def lookup_candidates(lookup):
+    imdb_id, media_type, tmdb_id = lookup
+    typed = media_type in ("movie", "show")
+    valid_tmdb = typed and re.fullmatch(r"[1-9][0-9]*", tmdb_id or "")
+    candidates = []
+    if valid_tmdb:
+        candidates.append(("tmdb", media_type, tmdb_id, tmdb_id))
+    if re.fullmatch(r"tt[0-9]+", imdb_id or ""):
+        for kind in ((media_type,) if typed else ("movie", "show")):
+            candidates.append(("imdb", kind, imdb_id, tmdb_id if valid_tmdb else ""))
+    return candidates
+
+
+def candidate_cache_key(candidate):
+    provider, kind, media_id, expected_tmdb = candidate
+    key = f"{CACHE_VERSION}:{provider}:{kind}:{media_id}"
+    if provider == "imdb" and expected_tmdb:
+        key += f":tmdb:{expected_tmdb}"
+    return key
+
+
+def normalise_lookup(meta):
+    return (str(meta.get("imdb_id") or ""), meta.get("media_type") or "",
+            str(meta.get("tmdb_id") or ""))
+
+
 class MDbListAPI:
     last_checked_imdb_id = None
 
-    def __init__(self):
-        self.connect_database()
+    def __init__(self, cache_only=False):
+        self.session = None
+        if cache_only:
+            # A cache-only reader is used by the monitor on focus changes.
+            # It must never wait for internet requests or long SQLite locks.
+            if not xbmcvfs.exists(ratings_database_path):
+                raise database.OperationalError("Ratings cache not created")
+            self.dbcon = database.connect(ratings_database_path, timeout=0.05)
+            self.dbcur = self.dbcon.cursor()
+        else:
+            self.connect_database()
 
     def connect_database(self):
         if not xbmcvfs.exists(settings_path):
@@ -67,7 +132,12 @@ class MDbListAPI:
             raise
 
     def close(self):
-        self.dbcon.close()
+        try:
+            self.dbcon.close()
+        finally:
+            if self.session is not None:
+                release_session(self.session)
+                self.session = None
 
     def datetime_workaround(self, data, str_format):
         try:
@@ -82,19 +152,21 @@ class MDbListAPI:
         ).fetchone()[0]
 
     def insert_or_update_ratings(self, imdb_id, ratings, generation):
-        # A network request started before a clear must not repopulate the DB.
-        # Check and write within one SQLite write transaction.
+        return self.insert_or_update_many({imdb_id: ratings}, generation)
+
+    def insert_or_update_many(self, entries, generation):
+        # Cache an entire response in a single transaction. A clear during an
+        # in-flight network request must not repopulate the cleared database.
+        if not entries:
+            return generation == self.cache_generation()
         with self.dbcon:
             self.dbcon.execute("BEGIN IMMEDIATE")
             if generation != self.cache_generation():
                 return False
-            ratings_data = json.dumps(ratings)
-            self.dbcur.execute(
-                """
-                INSERT OR REPLACE INTO ratings (imdb_id, ratings, last_updated)
-                VALUES (?, ?, ?)
-                """,
-                (imdb_id, ratings_data, dt.datetime.now()),
+            now = dt.datetime.now()
+            self.dbcur.executemany(
+                "INSERT OR REPLACE INTO ratings (imdb_id, ratings, last_updated) VALUES (?, ?, ?)",
+                [(key, json.dumps(value), now) for key, value in entries.items()],
             )
         return True
 
@@ -140,54 +212,48 @@ class MDbListAPI:
     def has_ratings(data):
         return any(data.get(key) for key in RATING_KEYS)
 
+    def get_cached_lookup(self, lookup):
+        """Read existing ratings only, never access the network."""
+        candidates = lookup_candidates(lookup)
+        if not candidates:
+            return {}
+        incomplete = False
+        best = {}
+        for candidate in candidates:
+            data = self.get_cached_info(candidate_cache_key(candidate))
+            if data is None:
+                incomplete = True
+            elif self.has_ratings(data):
+                return data
+            elif data and not best:
+                best = data
+        return None if incomplete else best
+
     def fetch_info(self, meta, api_key):
-        imdb_id = str(meta.get("imdb_id") or "")
-        tmdb_id = str(meta.get("tmdb_id") or "")
-        media_type = meta.get("media_type")
-        # TMDb IDs identify the specific movie/show record. IMDb is the
-        # alternative, and unknown media types use explicit typed IMDb lookups.
-        # Never use a numeric TMDb ID without knowing its media type.
-        lookups = []
-        if media_type in ("movie", "show") and re.fullmatch(r"[1-9][0-9]*", tmdb_id):
-            lookups.append(("tmdb", media_type, tmdb_id))
-        if re.fullmatch(r"tt[0-9]+", imdb_id):
-            kinds = (media_type,) if media_type in ("movie", "show") else ("movie", "show")
-            lookups.extend(("imdb", kind, imdb_id) for kind in kinds)
-        if not lookups or not api_key:
+        lookup = normalise_lookup(meta)
+        candidates = lookup_candidates(lookup)
+        if not candidates or not api_key:
             return {}
         generation = self.cache_generation()
+        cached = self.get_cached_lookup(lookup)
+        if cached is not None:
+            return cached
         best = {}
-        for provider, kind, media_id in lookups:
+        for candidate in candidates:
+            provider, kind, media_id, expected_tmdb = candidate
             if generation != self.cache_generation():
                 return {}
-            # An IMDb fallback for a known TMDb title must not reuse a cached
-            # result for a different TMDb record sharing that IMDb identifier.
-            expected_tmdb = tmdb_id if media_type == kind and re.fullmatch(r"[1-9][0-9]*", tmdb_id) else ""
-            cache_key = f"{CACHE_VERSION}:{provider}:{kind}:{media_id}"
-            if provider == "imdb" and expected_tmdb:
-                cache_key += f":tmdb:{expected_tmdb}"
-            data = self.get_cached_info(cache_key)
-            if data is not None:
-                lookup_log("database cache %s; ratings=%s" %
-                           (cache_key, "yes" if self.has_ratings(data) else "no"))
-            else:
-                # Do not issue a second request after authentication, rate
-                # limit, transport or server failures affecting the same API.
+            key = candidate_cache_key(candidate)
+            data = self.get_cached_info(key)
+            if data is None:
                 try:
                     lookup_log("request provider=%s type=%s id=%s" % (provider, kind, media_id))
                     data = self.get_result(provider, kind, media_id, api_key, expected_tmdb)
-                except requests.RequestException as exc:
-                    lookup_log("request error provider=%s id=%s exception=%s" %
-                               (provider, media_id, type(exc).__name__))
+                except requests.RequestException:
                     if best:
                         return best if generation == self.cache_generation() else {}
                     raise
-                lookup_log("result provider=%s id=%s supported_ratings=%s" %
-                           (provider, media_id,
-                            ",".join(key for key in RATING_KEYS if data.get(key)) or "none"))
-                # Store clean misses for a shorter time; transient failures
-                # are never written as negative cache entries.
-                if not self.insert_or_update_ratings(cache_key, data, generation):
+                if not self.insert_or_update_ratings(key, data, generation):
                     return {}
             if self.has_ratings(data):
                 return data if generation == self.cache_generation() else {}
@@ -195,22 +261,194 @@ class MDbListAPI:
                 best = data
         return best if generation == self.cache_generation() else {}
 
+    def fetch_batch(self, lookups, api_key, emit):
+        """Warm widget titles using the typed MDBList media batch endpoint.
+
+        Deliver disk hits and completed groups immediately. A missing row is
+        not a confirmed single-title 404; do not persist it as a negative.
+        Retain the TMDb-first / typed IMDb fallback order for each title.
+        """
+        generation = self.cache_generation()
+        remaining = {}
+        best = {}
+        incomplete = set()
+        for lookup in dict.fromkeys(lookups):
+            cached = self.get_cached_lookup(lookup)
+            if cached is not None:
+                emit(lookup, cached, "ok")
+            else:
+                remaining[lookup] = lookup_candidates(lookup)
+        while remaining:
+            if generation != self.cache_generation():
+                return
+            groups = {}
+            for lookup, candidates in list(remaining.items()):
+                while candidates:
+                    candidate = candidates[0]
+                    data = self.get_cached_info(candidate_cache_key(candidate))
+                    if data is None:
+                        groups.setdefault(candidate[:2], []).append((lookup, candidate))
+                        break
+                    candidates.pop(0)
+                    if self.has_ratings(data):
+                        emit(lookup, data, "ok")
+                        del remaining[lookup]
+                        break
+                    if data and not best.get(lookup):
+                        best[lookup] = data
+                else:
+                    emit(lookup, best.get(lookup, {}),
+                         "unconfirmed" if lookup in incomplete else "ok")
+                    del remaining[lookup]
+            for (provider, kind), items in groups.items():
+                for offset in range(0, len(items), BATCH_SIZE):
+                    if generation != self.cache_generation():
+                        return
+                    chunk = items[offset:offset + BATCH_SIZE]
+                    ids = list(dict.fromkeys(candidate[2] for _, candidate in chunk))
+                    payload = self.get_batch_result(provider, kind, ids, api_key)
+                    entries = {}
+                    completed = []
+                    for lookup, candidate in chunk:
+                        remaining[lookup].pop(0)
+                        _, _, media_id, expected_tmdb = candidate
+                        raw = payload.get(media_id)
+                        # The batch route must identify each returned title. In
+                        # particular, an IMDb fallback cannot resolve to a
+                        # different TMDb movie/show sharing the same IMDb ID.
+                        if (raw is None or
+                                (provider == "imdb" and expected_tmdb and
+                                 self.response_id(raw, "tmdb") != expected_tmdb)):
+                            incomplete.add(lookup)
+                            continue
+                        try:
+                            if not isinstance(raw.get("ratings"), list):
+                                raise ValueError("Batch media response has no ratings list")
+                            data = self.parse_ratings(raw)
+                        except (ValueError, TypeError):
+                            incomplete.add(lookup)
+                            continue
+                        entries[candidate_cache_key(candidate)] = data
+                        # Validated aliases allow a title whose focused item
+                        # exposes only the other ID to reuse the same result.
+                        if self.has_ratings(data):
+                            returned_imdb = self.response_id(raw, "imdb")
+                            returned_tmdb = self.response_id(raw, "tmdb", allow_generic=provider == "tmdb")
+                            if not re.fullmatch(r"[1-9][0-9]*", returned_tmdb):
+                                returned_tmdb = ""
+                            aliases = []
+                            if re.fullmatch(r"tt[0-9]+", returned_imdb):
+                                aliases.append(("imdb", kind, returned_imdb, returned_tmdb))
+                                aliases.append(("imdb", kind, returned_imdb, ""))
+                            if returned_tmdb:
+                                aliases.append(("tmdb", kind, returned_tmdb, returned_tmdb))
+                            for alias in aliases:
+                                alias_key = candidate_cache_key(alias)
+                                # Preserve a fresh single-title cache entry
+                                # (it may include a trailer omitted in a batch).
+                                existing = self.get_cached_info(alias_key)
+                                if existing is None or not self.has_ratings(existing):
+                                    entries.setdefault(alias_key, data)
+                            completed.append((lookup, data))
+                        elif data and not best.get(lookup):
+                            best[lookup] = data
+                    if not self.insert_or_update_many(entries, generation):
+                        return
+                    for lookup, data in completed:
+                        emit(lookup, data, "ok")
+                        del remaining[lookup]
+
+    @staticmethod
+    def response_id(data, provider, allow_generic=False):
+        ids = data.get("ids") or {}
+        values = [ids.get(provider)] if isinstance(ids, dict) else []
+        values.extend((data.get(provider + "id"), data.get(provider + "_id")))
+        values = {str(value) for value in values if value not in (None, "")}
+        if len(values) == 1:
+            return next(iter(values))
+        # Do not trust a generic ID if explicitly named provider IDs conflict.
+        if not values and allow_generic and provider == "tmdb" and data.get("id") is not None:
+            return str(data["id"])
+        return ""
+
+    @staticmethod
+    def response_kind(data):
+        value = data.get("type") or data.get("mediatype") or data.get("media_type")
+        return {"tvshow": "show", "tv": "show"}.get(value, value) if isinstance(value, str) else ""
+
+    @staticmethod
+    def handle_cooldown(response, api_key):
+        if response.status_code == 429:
+            try:
+                delay = max(1, int(response.headers.get("Retry-After", "60")))
+            except (ValueError, TypeError):
+                delay = 60
+        elif response.status_code in (401, 403):
+            delay = 30
+        else:
+            return
+        with _rate_limit_lock:
+            rate_limit_until[api_key] = max(rate_limit_until.get(api_key, 0), time.monotonic() + delay)
+
+    def get_batch_result(self, provider, media_type, media_ids, api_key):
+        if time.monotonic() < rate_limit_until.get(api_key, 0):
+            raise requests.HTTPError("MDBList API cooldown")
+        if time.monotonic() < batch_unavailable_until.get(api_key, 0):
+            raise BatchUnavailable()
+        if self.session is None:
+            self.session = acquire_session()
+        body = {"ids": [int(value) if provider == "tmdb" else value for value in media_ids]}
+        response = self.session.post(batch_url % (provider, media_type),
+                                     params={"apikey": api_key}, json=body, timeout=(4, 10))
+        with response:
+            lookup_log("batch HTTP %s provider=%s type=%s count=%d" %
+                       (response.status_code, provider, media_type, len(media_ids)))
+            self.handle_cooldown(response, api_key)
+            if response.status_code in (400, 404, 405, 413, 422, 501):
+                batch_unavailable_until[api_key] = time.monotonic() + 300
+                raise BatchUnavailable()
+            response.raise_for_status()
+            raw = response.json()
+        if not isinstance(raw, list):
+            # A rejected or unexpected batch format is not evidence that any
+            # individual title is missing. Fall back to single-title requests.
+            batch_unavailable_until[api_key] = time.monotonic() + 300
+            raise BatchUnavailable()
+        requested = set(media_ids)
+        result = {}
+        ambiguous = set()
+        for item in raw:
+            if not isinstance(item, dict) or item.get("error"):
+                continue
+            kind = self.response_kind(item)
+            if kind and kind != media_type:
+                continue
+            identity = self.response_id(item, provider, allow_generic=provider == "tmdb")
+            if identity not in requested or identity in ambiguous:
+                continue
+            if identity in result:
+                # Ambiguous duplicate identity: confirm via the single route.
+                result.pop(identity)
+                ambiguous.add(identity)
+            else:
+                result[identity] = item
+        return result
+
     def get_result(self, provider, media_type, media_id, api_key, expected_tmdb=""):
         if time.monotonic() < rate_limit_until.get(api_key, 0):
             raise requests.HTTPError("MDBList rate limit cooldown")
-        response = session.get(api_url % (provider, media_type, media_id),
-                               params={"apikey": api_key}, timeout=(5, 15))
+        # Each concurrent worker owns its own Session; requests.Session is
+        # not shared across threads.
+        if self.session is None:
+            self.session = acquire_session()
+        response = self.session.get(api_url % (provider, media_type, media_id),
+                               params={"apikey": api_key}, timeout=(3, 8))
         with response:
             lookup_log("HTTP %s provider=%s type=%s id=%s" %
                        (response.status_code, provider, media_type, media_id))
             if response.status_code == 404:
                 return {}
-            if response.status_code == 429:
-                try:
-                    delay = max(1, int(response.headers.get("Retry-After", "60")))
-                except (ValueError, TypeError):
-                    delay = 60
-                rate_limit_until[api_key] = time.monotonic() + delay
+            self.handle_cooldown(response, api_key)
             if response.status_code != 200:
                 response.raise_for_status()
                 return {}
@@ -219,7 +457,7 @@ class MDbListAPI:
             raise ValueError("Invalid MDBList media response")
         if json_data.get("error"):
             raise ValueError("MDBList returned an error response")
-        if json_data.get("type") and json_data["type"] != media_type:
+        if self.response_kind(json_data) and self.response_kind(json_data) != media_type:
             lookup_log("response media type mismatch")
             return {}
         ids = json_data.get("ids") or {}
@@ -232,6 +470,10 @@ class MDbListAPI:
             if expected_tmdb and returned_tmdb and str(returned_tmdb) != expected_tmdb:
                 lookup_log("response TMDb ID mismatch; ignoring alternative record")
                 return {}
+        return self.parse_ratings(json_data)
+
+    @staticmethod
+    def parse_ratings(json_data):
         ratings = json_data.get("ratings") or []
         if not isinstance(ratings, list):
             raise ValueError("Invalid MDBList ratings response")
@@ -330,16 +572,72 @@ def play_trailer_in_window(play_url):
     xbmc.Player().play(play_url, list_item)
 
 
+def selected_trailer_lookup():
+    row = xbmc.getInfoLabel("Window.Property(fentastic.widget_rating_row)")
+    prefixes = ("ListItem.",)
+    if row.isdigit() and (xbmc.getCondVisibility("Control.HasFocus(%s)" % row) or
+                          xbmc.getCondVisibility("Window.IsVisible(contextmenu)")):
+        prefixes = ("Container(%s).ListItem." % row, "ListItem.")
+    for prefix in prefixes:
+        kind = xbmc.getInfoLabel(prefix + "DBtype").lower()
+        if kind not in ("movie", "tvshow", "season", "episode"):
+            continue
+        imdb_id = ""
+        for field in ("IMDBNumber", "UniqueID(imdb)"):
+            value = xbmc.getInfoLabel(prefix + field)
+            if re.fullmatch(r"tt[0-9]+", value or ""):
+                imdb_id = value
+                break
+        tmdb_id = ""
+        media_type = {"movie": "movie", "tvshow": "show"}.get(kind, "")
+        if media_type:
+            for field in ("UniqueID(tmdb)", "Property(tmdb_id)", "Property(tmdbid)"):
+                value = xbmc.getInfoLabel(prefix + field)
+                if re.fullmatch(r"[1-9][0-9]*", value or ""):
+                    tmdb_id = value
+                    break
+        if imdb_id or tmdb_id:
+            return imdb_id, media_type, tmdb_id
+    return "", "", ""
+
+
 def play_trailer():
-    if xbmc.getCondVisibility("!String.IsEmpty(Skin.String(mdblist_api_key))"):
-        trailer_url = xbmc.getInfoLabel("Window.Property(fentastic.trailer)")
-        if trailer_url:
-            match = re.search(r"v=([a-zA-Z0-9_-]+)", trailer_url)
-            if match:
-                video_id = match.group(1)
-                xbmc.executebuiltin("Skin.SetBool(TrailerPlaying)")
-                play_url = "plugin://plugin.video.youtube/play/?video_id=" + video_id
-                play_trailer_in_window(play_url)
+    api_key = xbmc.getInfoLabel("Skin.String(mdblist_api_key)")
+    if not api_key:
+        return
+    lookup = selected_trailer_lookup()
+    imdb_id, kind, tmdb_id = lookup
+    # A previous title's published trailer may briefly remain while focus moves.
+    # Trust it only if the published identity matches the selected poster.
+    matches = bool(imdb_id and imdb_id == xbmc.getInfoLabel("Window.Property(fentastic.rating_item)"))
+    if tmdb_id and kind in ("movie", "show"):
+        matches = matches or tmdb_id == xbmc.getInfoLabel("Window.Property(fentastic.rating_tmdb_%s)" % kind)
+    trailer_url = xbmc.getInfoLabel("Window.Property(fentastic.trailer)") if matches else ""
+    if not trailer_url and lookup_candidates(lookup):
+        # Batch results may omit trailer metadata. Only perform a full
+        # lookup when a user actually requests a trailer.
+        api = None
+        try:
+            api = MDbListAPI()
+            for provider, kind, media_id, expected in lookup_candidates(lookup):
+                result = api.get_result(provider, kind, media_id, api_key, expected)
+                trailer_url = result.get("trailer", "")
+                if trailer_url:
+                    break
+        except Exception as exc:
+            lookup_log("trailer lookup failed (%s)" % type(exc).__name__)
+        finally:
+            if api is not None:
+                api.close()
+        if lookup != selected_trailer_lookup():
+            return
+    if trailer_url:
+        match = re.search(r"v=([a-zA-Z0-9_-]+)", trailer_url)
+        if match:
+            video_id = match.group(1)
+            xbmc.executebuiltin("Skin.SetBool(TrailerPlaying)")
+            play_url = "plugin://plugin.video.youtube/play/?video_id=" + video_id
+            play_trailer_in_window(play_url)
 
 
 def set_api_key():
